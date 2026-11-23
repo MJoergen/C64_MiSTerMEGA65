@@ -119,9 +119,33 @@
 //       full FIFO; DRQ never high while the FIFO is full; no write-FIFO
 //       residue is ever left behind at an op boundary.
 //
+// Step rate (issue #257). The mock backend steps like the controller's step
+// engine: it takes a request edge only while idle, acknowledges 3.028 ms
+// after it (4.028 ms after a reversal) and reports the head settled 18 ms
+// after the pulse.
+//   (25) the step requests of every Type-I command and its BUSY time: the
+//       distance between two requests is the rate time of the command
+//       (exact to the clk8m tick for the codes 00 and 01, 6 and 12 ms) or the
+//       acknowledge where that is longer (codes 10 and 11, 2 and 3 ms, and a
+//       reversal); BUSY of a command with n steps lasts n paces, of a
+//       command without a step the minimum busy time; a Seek, a Restore
+//       whose track 0 sensor answers only after the acknowledge (track 0 is
+//       examined after the rate time), single Step In / Step Out / Step, a
+//       reversal; a Force Interrupt in the rate time of a Step followed by a
+//       Step Out (steps at once, outward, one rate time), in the minimum
+//       busy time of a zero-step Seek followed by a Seek (steps), in the
+//       rate time of a Seek followed by a Read Address (no further step,
+//       byte-exact); a Force Interrupt before the acknowledge followed by a
+//       Step Out (reported: the controller loses that request); the verify
+//       option; with +long a Restore that runs into its bound of 255 steps.
+//       No request edge is lost by the controller outside of that one case.
+//
 // Run:
 //   iverilog -g2012 -o tb.vvp tb_fdc1772_physical.sv fdc1772.v iecdrv_misc.sv
 //   vvp tb.vvp        (nonzero exit / $fatal on any mismatch)
+//   vvp tb.vvp +only25        group (25) alone
+//   vvp tb.vvp +long          with the 255-step Restore (1.5 s more)
+//   vvp tb.vvp +stopfail      end at the first failure (mutant runs)
 //
 // C64MEGA65 project, GPLv3.
 //
@@ -318,6 +342,11 @@ module tb_fdc1772_physical;
 	endfunction
 
 	integer errors = 0;
+	// +stopfail ends the run at the first failure (mutant runs)
+	always @(errors) if (errors > 0 && $test$plusargs("stopfail")) begin
+		$display("==== STOPFAIL: first failure @%0t ====", $time);
+		$fatal(1, "first failure (+stopfail)");
+	end
 	task expect_eq(input [63:0] got, input [63:0] exp, input [255:0] what);
 	begin
 		if (got !== exp) begin
@@ -628,8 +657,31 @@ module tb_fdc1772_physical;
 
 	reg        be_stepreq_sd = 0, be_rdreq_sd = 0, be_cancel_sd = 0;
 	integer    head = 3;             // head cylinder; Restore steps to 0
-	reg [3:0]  step_dly = 0;
-	reg        step_busy_be = 0;
+	// Step engine of the controller (physical_1581_controller, generics at
+	// 50 MHz): a request edge is taken only while the engine is idle (an edge
+	// that arrives while it works is lost, as in the controller's SI_IDLE);
+	// 24 us direction setup, 4 us STEP pulse (the head moves at its trailing
+	// edge), 3 ms recovery (4 ms after a reversal), then the acknowledge; the
+	// head settles 18 ms after the pulse. Acknowledge 3.028 ms after the
+	// request edge, 4.028 ms after a reversal.
+	localparam integer BE_SETUP  = 1200;      // G_DIR_SETUP_CYC
+	localparam integer BE_LOW    = 200;       // G_STEP_LOW_CYC
+	localparam integer BE_REC    = 150000;    // G_STEP_REC_CYC
+	localparam integer BE_REV    = 200000;    // G_STEP_REV_CYC
+	localparam integer BE_SETTLE = 900000;    // G_SETTLE_CYC
+	reg [1:0]  step_st = 0;          // 0 idle, 1 setup, 2 pulse, 3 recovery
+	integer    step_cnt = 0;
+	reg        step_dir_be = 0, step_rev_be = 0;
+	reg        last_out_be = 0, last_vld_be = 0;
+	integer    settle_cnt = 0;
+	reg        settled_be = 1;
+	integer    be_step_lost = 0;     // request edges that arrived while the engine worked
+	integer    be_pulses = 0;        // STEP pulses issued
+	integer    tr00_lag = 0;         // stimulus: clk_be cycles from a pulse until track0 follows the head
+	reg        tr00_dead = 0;        // stimulus: the track 0 sensor never answers
+	integer    tr00_cnt = 0;
+	reg        tr00_be = 0;
+	time       t_be_pulse = 0;       // trailing edge of the last STEP pulse
 	reg [3:0]  be_state = 0;
 	reg        be_pend = 0;          // request-pending latch (req while busy)
 	reg [1:0]  be_seq = 0;           // request tag sampled at acceptance
@@ -724,27 +776,56 @@ module tb_fdc1772_physical;
 		be_cancel_sd  <= be_cancel_s;
 
 		// live state
-		phys_track0       <= (head == 0);
+		phys_track0       <= tr00_be;
 		phys_media_ready  <= 1'b1;
 		phys_motor_on     <= 1'b1;
-		phys_head_settled <= 1'b1;
+		phys_head_settled <= settled_be;
 		phys_wprot        <= be_wprot;              // #244: tab stimulus (0 for groups 1-13)
 		phys_change       <= 1'b0;
 
-		// ---- Type-I step: move the head, then ack after a few cycles ----
-		if (be_stepreq_s ^ be_stepreq_sd) begin
-			if (phys_step_outward) head <= (head == 0) ? 0 : head - 1;
-			else                   head <= head + 1;
-			step_busy_be <= 1'b1;
-			step_dly     <= 4'd6;
+		// ---- track 0 sensor: follows the head, tr00_lag cycles after a pulse ----
+		if (tr00_cnt != 0) tr00_cnt <= tr00_cnt - 1;
+		else               tr00_be  <= (head == 0) && !tr00_dead;
+
+		// ---- head settle: 18 ms after the last pulse ----
+		if (settle_cnt != 0) begin
+			settle_cnt <= settle_cnt - 1;
+			if (settle_cnt == 1) settled_be <= 1'b1;
 		end
-		if (step_busy_be) begin
-			if (step_dly != 0) step_dly <= step_dly - 4'd1;
-			else begin
-				phys_step_ack_tgl <= ~phys_step_ack_tgl;
-				step_busy_be <= 1'b0;
-			end
+
+		// ---- Type-I step engine (see the declarations) ----
+		case (step_st)
+		2'd0: if (be_stepreq_s ^ be_stepreq_sd) begin
+			step_dir_be <= phys_step_outward;
+			step_rev_be <= last_vld_be && (phys_step_outward != last_out_be);
+			settled_be  <= 1'b0;
+			settle_cnt  <= 0;
+			step_cnt    <= BE_SETUP;
+			step_st     <= 2'd1;
 		end
+		2'd1: if (step_cnt != 0) step_cnt <= step_cnt - 1;
+		      else begin step_cnt <= BE_LOW; step_st <= 2'd2; end
+		2'd2: if (step_cnt != 0) step_cnt <= step_cnt - 1;
+		      else begin
+			if (step_dir_be) head <= (head == 0) ? 0 : head - 1;
+			else             head <= head + 1;
+			last_out_be <= step_dir_be;
+			last_vld_be <= 1'b1;
+			be_pulses   <= be_pulses + 1;
+			t_be_pulse  = $time;
+			tr00_cnt    <= tr00_lag;
+			settle_cnt  <= BE_SETTLE;
+			step_cnt    <= step_rev_be ? BE_REV : BE_REC;
+			step_st     <= 2'd3;
+		      end
+		2'd3: if (step_cnt != 0) step_cnt <= step_cnt - 1;
+		      else begin
+			phys_step_ack_tgl <= ~phys_step_ack_tgl;
+			step_st <= 2'd0;
+		      end
+		endcase
+		if (step_st != 2'd0 && (be_stepreq_s ^ be_stepreq_sd))
+			be_step_lost <= be_step_lost + 1;
 
 		// ---- request/cancel edges (any state): pending latch, cancel abort ----
 		if (be_rdreq_s ^ be_rdreq_sd)
@@ -1402,6 +1483,112 @@ module tb_fdc1772_physical;
 	always @(negedge fdc_busy) t_wd_busy_fall = $time;
 
 	// -----------------------------------------------------------------------
+	// (25) step rate. Every step request of the WD (a toggle of
+	// phys_step_req_tgl) with its time and direction, and every read-op
+	// request with its time and op code. Bench time: one clk8m tick = 120 ns,
+	// so the rate codes 00 / 01 / 10 / 11 are 48000 / 96000 / 16000 / 24000
+	// ticks = 5.76 / 11.52 / 1.92 / 2.88 ms; the mock acknowledges a step
+	// 3.028 ms after the request (4.028 ms after a reversal), which is the
+	// pace for the codes 10 and 11.
+	// -----------------------------------------------------------------------
+	localparam integer TICK_NS = 120;
+	localparam integer R6_NS  = 48000 * TICK_NS;
+	localparam integer R12_NS = 96000 * TICK_NS;
+	localparam integer R2_NS  = 16000 * TICK_NS;
+	localparam integer R3_NS  = 24000 * TICK_NS;
+	localparam integer ACK_NS = (BE_SETUP + BE_LOW + BE_REC + 3) * 20;   // 3.028 ms
+	localparam integer REV_NS = (BE_SETUP + BE_LOW + BE_REV + 3) * 20;   // 4.028 ms
+	localparam integer MIN_NS = 12000 * TICK_NS;                         // PHYS_T1_MIN_TICKS
+	time    t_req [0:1023];
+	reg     o_req [0:1023];
+	integer n_req = 0;
+	always @(phys_step_req_tgl) if ($time > 0) begin
+		#1;
+		if (n_req < 1024) begin t_req[n_req] = $time - 1; o_req[n_req] = phys_step_outward; end
+		n_req = n_req + 1;
+	end
+	time    t_rdreq = 0;
+	reg [2:0] op_rdreq = 0;
+	always @(phys_rd_req_tgl) if ($time > 0) begin
+		#1;
+		t_rdreq = $time - 1; op_rdreq = phys_rd_op;
+	end
+
+	// run one Type-I command: write it, wait for BUSY to rise and to fall
+	// (bounded by max_ms); r0 = index of its first step request, nst = number
+	// of its requests, busy_ns = its BUSY time
+	integer r0, nst;
+	time    busy_ns;
+	task t1_run(input [7:0] c, input integer max_ms, input [255:0] what);
+		integer n;
+	begin
+		r0 = n_req;
+		cpu_write(REG_CMDSTATUS, c);
+		wait_busy(1'b1, what);
+		n = 0;
+		while (fdc_busy !== 1'b0) begin
+			@(posedge clkcpu);
+			n = n + 1;
+			if (n > max_ms * 16667) begin
+				errors = errors + 1;
+				$display("FAIL: BUSY still set after %0d ms (%0s) @%0t", max_ms, what, $time);
+				disable t1_run;
+			end
+		end
+		nst = n_req - r0;
+		busy_ns = t_wd_busy_fall - t_wd_busy_rise;
+	end
+	endtask
+
+	task chk(input cond, input [255:0] what, input [511:0] msg);
+	begin
+		if (cond !== 1'b1) begin
+			errors = errors + 1;
+			$display("FAIL: %0s: %0s @%0t", what, msg, $time);
+		end else
+			$display("ok  : %0s: %0s", what, msg);
+	end
+	endtask
+
+	// check the requests r0 .. r0+nst-1 of the last t1_run: their number, their
+	// direction, the distance between two of them (lo..hi ns; the first one
+	// may differ for a reversal: lo1..hi1), and the BUSY time (blo..bhi ns)
+	task t1_check(input integer n_exp, input outward, input integer lo1, input integer hi1,
+	              input integer lo, input integer hi, input integer blo, input integer bhi,
+	              input [255:0] what);
+		integer j, bad_d, bad_o;
+		time    d, dmin, dmax;
+	begin
+		chk(nst == n_exp, what, "number of step requests");
+		if (nst != n_exp) $display("      %0d requests, expected %0d", nst, n_exp);
+		bad_d = 0; bad_o = 0; dmin = 0; dmax = 0;
+		for (j = 0; j < nst && j < n_exp; j = j + 1) begin
+			if (o_req[r0 + j] !== outward) bad_o = bad_o + 1;
+			if (j > 0) begin
+				d = t_req[r0 + j] - t_req[r0 + j - 1];
+				if (j == 1 || d < dmin) dmin = d;
+				if (j == 1 || d > dmax) dmax = d;
+				if (j == 1 ? (d < lo1 || d > hi1) : (d < lo || d > hi)) begin
+					bad_d = bad_d + 1;
+					if (bad_d < 4) $display("FAIL: %0s: distance %0d -> %0d = %0d ns", what, j - 1, j, d);
+				end
+			end
+		end
+		chk(bad_o == 0, what, "every request in the expected direction");
+		if (n_exp > 1) begin
+			$display("info: %0s: step distances %0d .. %0d ns", what, dmin, dmax);
+			chk(bad_d == 0, what, "step distances within the window");
+		end
+		$display("info: %0s: BUSY %0d ns (%0d steps)", what, busy_ns, nst);
+		if (busy_ns < blo || busy_ns > bhi) begin
+			errors = errors + 1;
+			$display("FAIL: %0s: BUSY %0d ns outside [%0d, %0d]", what, busy_ns, blo, bhi);
+		end else
+			$display("ok  : %0s: BUSY within [%0d, %0d] ns", what, blo, bhi);
+	end
+	endtask
+
+	// -----------------------------------------------------------------------
 	// stimulus
 	// -----------------------------------------------------------------------
 	reg  [7:0]  rbyte, status;
@@ -1416,7 +1603,9 @@ module tb_fdc1772_physical;
 		// global watchdog (the paced RS ops alone are ~15.5 ms each; tests
 		// 2a, 3 and 10 each stream a full 512-byte sector at pace)
 		// (#244: the write groups add ~300 ms of disk time)
-		#1_200_000_000;
+		// (#257: group (25) adds about 300 ms, +long another 1.5 s)
+		if ($test$plusargs("long")) #3_000_000_000;
+		else                        #1_200_000_000;
 		$display("FAIL: global timeout");
 		$fatal(1, "global timeout");
 	end
@@ -1446,6 +1635,11 @@ module tb_fdc1772_physical;
 		floppy_reset = 1'b1;
 		repeat (8) @(posedge clkcpu);
 		exp_fin = 0;
+
+		// +only25 runs the step-rate group (25) alone; the groups (1) to (24)
+		// are this named block
+		begin : g_1_24
+		if ($test$plusargs("only25")) disable g_1_24;
 
 		// ------------- (1) REGISTER-INIT READBACK (ROM $C343 pattern) -------------
 		// The DOS power-up self test writes $FF..$01 to the WD track/sector/data
@@ -2276,6 +2470,194 @@ module tb_fdc1772_physical;
 		expect_eq(viol_push_full, 0, "(24) no push strobe into a full write FIFO");
 		expect_eq(viol_drq_feed, 0, "(24) DRQ never high on a write op while the synced feed was 0");
 		expect_eq(viol_drq_feedraw, 0, "(24) DRQ never high more than 8 clkcpu after feed fell");
+		end // g_1_24
+
+		// ------------- (25) STEP RATE OF THE TYPE-I COMMANDS -------------
+		// The steps of a Type-I command follow its rate bits, the acknowledge of
+		// the controller is the lower bound, and BUSY of a command with n steps
+		// lasts n rate times (+ 2 or 3 clk8m ticks of command start and end).
+		$display("--- (25) STEP RATE: rate bits of the command, the acknowledge as the lower bound ---");
+		tr00_lag = 0;
+		// 25a: home; a Seek over five cylinders; a Restore over five cylinders
+		// with a track 0 sensor that follows the head only 4 ms after the
+		// pulse (after the acknowledge, before the rate time): the WD examines
+		// track 0 after the rate time, so the Restore ends after five steps
+		t1_run(8'h0B, 1000, "(25a) home");
+		chk(head === 0, "(25a)", "head at track 0 after the home Restore");
+		cpu_write(REG_DATA, 8'd5);
+		t1_run(8'h18, 100, "(25a) seek 0-5");
+		t1_check(5, 1'b0, R6_NS, R6_NS, R6_NS, R6_NS, 5 * R6_NS, 5 * R6_NS + 1000, "(25a) seek 0-5");
+		chk(head === 5, "(25a)", "head at cylinder 5 after the Seek");
+		tr00_lag = 200000;
+		t1_run(8'h08, 100, "(25a) restore 5");
+		tr00_lag = 0;
+		t1_check(5, 1'b1, R6_NS, R6_NS, R6_NS, R6_NS, 5 * R6_NS, 5 * R6_NS + 1000, "(25a) restore 5");
+		chk(head === 0, "(25a)", "head at track 0 after the Restore");
+		cpu_read(REG_TRACK, rbyte);
+		chk(rbyte === 8'd0, "(25a)", "track register 0 after the Restore");
+		cpu_read(REG_CMDSTATUS, status);
+		chk(status[4] === 1'b0, "(25a)", "no seek error after the Restore");
+		chk(status[2] === 1'b1, "(25a)", "track 0 in the status after the Restore");
+
+		// 25b: the four rate codes, a Seek of three steps inward each; codes 10
+		// and 11 (2 and 3 ms) are below the acknowledge, which sets the pace
+		cpu_write(REG_DATA, 8'd3);
+		t1_run(8'h18, 100, "(25b) r00 0-3");
+		t1_check(3, 1'b0, R6_NS, R6_NS, R6_NS, R6_NS, 3 * R6_NS, 3 * R6_NS + 1000, "(25b) r00 6 ms");
+		cpu_write(REG_DATA, 8'd6);
+		t1_run(8'h19, 100, "(25b) r01 3-6");
+		t1_check(3, 1'b0, R12_NS, R12_NS, R12_NS, R12_NS, 3 * R12_NS, 3 * R12_NS + 1000, "(25b) r01 12 ms");
+		cpu_write(REG_DATA, 8'd9);
+		t1_run(8'h1A, 100, "(25b) r10 6-9");
+		t1_check(3, 1'b0, ACK_NS, ACK_NS + 1500, ACK_NS, ACK_NS + 1500,
+		         3 * ACK_NS, 3 * ACK_NS + 4000, "(25b) r10 2 ms");
+		cpu_write(REG_DATA, 8'd12);
+		t1_run(8'h1B, 100, "(25b) r11 9-12");
+		t1_check(3, 1'b0, ACK_NS, ACK_NS + 1500, ACK_NS, ACK_NS + 1500,
+		         3 * ACK_NS, 3 * ACK_NS + 4000, "(25b) r11 3 ms");
+		chk(head === 12, "(25b)", "head at cylinder 12");
+		cpu_read(REG_TRACK, rbyte);
+		chk(rbyte === 8'd12, "(25b)", "track register 12");
+		// a reversal with code 11: the first step waits for the longer
+		// acknowledge of the reversal (4.03 ms)
+		cpu_write(REG_DATA, 8'd10);
+		t1_run(8'h1B, 100, "(25b) r11 12-10");
+		t1_check(2, 1'b1, REV_NS, REV_NS + 1500, ACK_NS, ACK_NS + 1500,
+		         REV_NS + ACK_NS, REV_NS + ACK_NS + 4000, "(25b) r11 reversal");
+		chk(head === 10, "(25b)", "head at cylinder 10 after the reversal");
+
+		// 25c: single steps as the 1581 ROM issues them ($48, $68: u = 0), the
+		// Step Out a reversal; then a Step ($38, u = 1) in the last direction
+		cpu_read(REG_TRACK, rbyte);
+		t1_run(8'h48, 100, "(25c) step in");
+		t1_check(1, 1'b0, 0, 0, 0, 0, R6_NS, R6_NS + 600, "(25c) step in $48");
+		chk(head === 11, "(25c)", "head +1 after Step In");
+		cpu_read(REG_TRACK, status);
+		chk(status === rbyte, "(25c)", "u = 0: track register unchanged");
+		t1_run(8'h68, 100, "(25c) step out");
+		t1_check(1, 1'b1, 0, 0, 0, 0, R6_NS, R6_NS + 600, "(25c) step out $68");
+		chk(head === 10, "(25c)", "head -1 after Step Out");
+		t1_run(8'h38, 100, "(25c) step");
+		t1_check(1, 1'b1, 0, 0, 0, 0, R6_NS, R6_NS + 600, "(25c) step $38");
+		chk(head === 9, "(25c)", "Step repeats the last direction");
+		cpu_read(REG_TRACK, rbyte);
+		chk(rbyte === 8'd9, "(25c)", "u = 1: track register 9");
+
+		// 25d: a Seek of zero steps keeps the minimum BUSY time
+		cpu_write(REG_DATA, 8'd9);
+		t1_run(8'h18, 100, "(25d) seek 0");
+		t1_check(0, 1'b0, 0, 0, 0, 0, MIN_NS, MIN_NS + 600, "(25d) seek 0 steps");
+
+		// 25e: Force Interrupt in the rate time of a Step In (12 ms), then a
+		// Step Out: the Step Out steps outward at once and lasts one rate time
+		// of its own (no rate time survives, no state of the old command)
+		r0 = n_req;
+		cpu_write(REG_CMDSTATUS, 8'h49);
+		wait_busy(1'b1, "(25e) step in r01");
+		wait (n_req == r0 + 1);
+		#(t_req[r0] + 5_000_000 - $time);
+		chk(fdc_busy === 1'b1, "(25e)", "Step In r01 still BUSY 5 ms after its step (rate time)");
+		k = be_step_lost;
+		cpu_write(REG_CMDSTATUS, 8'hD0);
+		wait_busy(1'b0, "(25e) FI");
+		chk(n_req === r0 + 1, "(25e)", "no further step of the interrupted Step In");
+		t1_run(8'h68, 100, "(25e) step out");
+		t1_check(1, 1'b1, 0, 0, 0, 0, R6_NS, R6_NS + 600, "(25e) step out after FI");
+		chk(t_req[r0] - t_wd_busy_rise <= 500, "(25e)", "the Step Out steps at once (no rate time left)");
+		chk(head === 9, "(25e)", "head back at cylinder 9");
+		chk(be_step_lost === k, "(25e)", "the controller lost no request");
+
+		// 25f: Force Interrupt in the minimum BUSY time of a zero-step Seek,
+		// then a Seek of two steps: it steps
+		cpu_write(REG_DATA, 8'd9);
+		cpu_write(REG_CMDSTATUS, 8'h18);
+		wait_busy(1'b1, "(25f) seek 0");
+		#500_000;
+		chk(fdc_busy === 1'b1, "(25f)", "zero-step Seek still BUSY after 0.5 ms");
+		cpu_write(REG_CMDSTATUS, 8'hD0);
+		wait_busy(1'b0, "(25f) FI");
+		cpu_write(REG_DATA, 8'd11);
+		t1_run(8'h18, 100, "(25f) seek 9-11");
+		t1_check(2, 1'b0, R6_NS, R6_NS, R6_NS, R6_NS, 2 * R6_NS, 2 * R6_NS + 1000, "(25f) seek after FI");
+		chk(head === 11, "(25f)", "head at cylinder 11");
+
+		// 25g: Force Interrupt in the rate time of a Seek (12 ms), then a
+		// Type-II command: the Seek stops after its second step, the Read
+		// Address starts at once and is byte-exact
+		cpu_write(REG_DATA, 8'd14);
+		r0 = n_req;
+		cpu_write(REG_CMDSTATUS, 8'h19);
+		wait_busy(1'b1, "(25g) seek r01");
+		wait (n_req == r0 + 2);
+		#(t_req[r0 + 1] + 5_000_000 - $time);
+		chk(fdc_busy === 1'b1 && n_req == r0 + 2, "(25g)", "Seek BUSY 5 ms after its second step, no third (rate time)");
+		cpu_write(REG_CMDSTATUS, 8'hD0);
+		wait_busy(1'b0, "(25g) FI");
+		cpu_read(REG_TRACK, rbyte);
+		chk(rbyte === 8'd13, "(25g)", "track register counts the two steps issued");
+		cpu_write(REG_SECTOR, 8'hEE);
+		cpu_write(REG_CMDSTATUS, 8'hC0);
+		wait_busy(1'b1, "(25g) read address");
+		rxcnt = 0;
+		rom_drain(5000, "(25g) read address");
+		exp_fin = exp_fin + 1;
+		chk(t_rdreq >= t_wd_busy_rise && t_rdreq - t_wd_busy_rise <= 2000, "(25g)", "the Read Address request follows the command at once");
+		chk(rxcnt === 6, "(25g)", "Read Address: 6 bytes");
+		swcrc = 16'hB230;
+		for (i = 0; i < 6 && i < rxcnt; i = i + 1)
+			swcrc = crc16(swcrc, rxbuf[i]);
+		chk(swcrc === 16'h0000, "(25g)", "Read Address: CRC residue 0");
+		chk(n_req === r0 + 2, "(25g)", "no further step of the interrupted Seek");
+		chk(head === 13, "(25g)", "head at cylinder 13");
+
+		// 25h: Force Interrupt while the controller still works on the step
+		// (before its acknowledge), then a Step Out. The WD side: one request,
+		// BUSY one rate time. The controller takes a request edge only while
+		// its step engine is idle, so this request is lost and the acknowledge
+		// of the interrupted step completes the Step Out: a property of the
+		// controller, reported here, not checked
+		k = be_step_lost; z = head;
+		r0 = n_req;
+		cpu_write(REG_CMDSTATUS, 8'h48);
+		wait_busy(1'b1, "(25h) step in");
+		wait (n_req == r0 + 1);
+		#(t_req[r0] + 1_000_000 - $time);
+		cpu_write(REG_CMDSTATUS, 8'hD0);
+		wait_busy(1'b0, "(25h) FI");
+		t1_run(8'h68, 100, "(25h) step out");
+		t1_check(1, 1'b1, 0, 0, 0, 0, R6_NS, R6_NS + 600, "(25h) step out");
+		u = be_step_lost - k;
+		$display("info: (25h) Step Out 1 ms after the Step In and its Force Interrupt: requests lost by the controller %0d, head %0d -> %0d",
+		         u, z, head);
+		t1_run(8'h0B, 1000, "(25h) home");
+		chk(head === 0, "(25h)", "head at track 0 after the home Restore");
+
+		// 25i: verify option: the verify op starts after the rate time and
+		// after the head has settled (18 ms after the last pulse)
+		cpu_write(REG_DATA, 8'd2);
+		t1_run(8'h1C, 200, "(25i) seek+V 0-2");
+		exp_fin = exp_fin + 1;
+		t1_check(2, 1'b0, R6_NS, R6_NS, R6_NS, R6_NS, 2 * R6_NS, 200_000_000, "(25i) seek+V");
+		chk(op_rdreq === 3'b010, "(25i)", "a verify op was requested");
+		$display("info: (25i) verify request %0d ns after the last step request, %0d ns after its pulse",
+		         t_rdreq - t_req[r0 + 1], t_rdreq - t_be_pulse);
+		chk(t_rdreq - t_be_pulse >= BE_SETTLE * 20 && t_rdreq - t_req[r0 + 1] >= R6_NS, "(25i)", "verify after the settle time and after the rate time");
+		cpu_read(REG_CMDSTATUS, status);
+		chk(status[4] === 1'b0, "(25i)", "no seek error after the verify");
+
+		// 25j (+long): a Restore whose track 0 sensor never answers ends
+		// after 255 steps at the rate of the command
+		if ($test$plusargs("long")) begin
+			tr00_dead = 1'b1;
+			t1_run(8'h08, 2000, "(25j) restore bound");
+			t1_check(255, 1'b1, R6_NS, R6_NS, R6_NS, R6_NS, 255 * R6_NS, 255 * R6_NS + 1000, "(25j) restore bound");
+			cpu_read(REG_CMDSTATUS, status);
+			chk(status[4] === 1'b1, "(25j)", "seek error after 255 steps");
+			tr00_dead = 1'b0;
+			t1_run(8'h0B, 1000, "(25j) home");
+		end
+
+		chk(be_step_lost === u, "(25)", "no request lost by the controller outside of (25h)");
 
 		// -------------------- verdict --------------------
 		repeat (10) @(posedge clkcpu);

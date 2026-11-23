@@ -302,9 +302,33 @@ reg         phys_draining = 1'b0;   // drain-episode tracker for phys_dbg_drain_
 // Type II/III ops are inherently slow (controller round trip >= ms) and Force
 // Interrupt must stay immediate, so only Type-I completion is gated. 12000
 // ticks ~= 1.5 ms, matching the real chip's order of magnitude (and the
-// rom_emu reference model's max(1,n)*1.5 ms).
+// rom_emu reference model's max(1,n)*1.5 ms). A command with steps lasts
+// longer than this anyway: n steps take n rate times (phys_rate_cnt below).
 localparam [13:0] PHYS_T1_MIN_TICKS = 14'd12000;
 reg  [13:0] phys_t1_min_cnt = 14'd0; // clk8m ticks; Type-I may not finish before 0
+
+// MEGA65 (#257): step rate of a Type-I command in phys mode. As on a WD1772,
+// the rate bits r1 r0 of the command set the time from one step to the next
+// and from the last step to the end of the command: 6, 12, 2 or 3 ms (1581
+// ROM: r1 r0 = 00, or 01 if its probe of the CIA TOD clock at $C36A fails).
+// phys_rate_cnt is loaded when a step is requested; the seek FSM evaluates,
+// steps again, verifies or finishes only when it has run out AND the
+// controller has acknowledged the step. The acknowledge (3.03 ms after the
+// request, 4.03 ms after a reversal: direction setup, pulse and recovery of
+// the controller's step engine) stays the lower bound, so the pace is the
+// larger of the two. Every accepted command clears the count: on the WD1772
+// the rate delay is a part of the command, so a Force Interrupt ends it with
+// the command, and the next command starts at once. Same table as
+// step_rate_clk of the image path, 20 bits wide (step_rate_clk wraps in 16
+// bits for 12 ms and above).
+wire [19:0] phys_rate_ticks =
+           (cmd[1:0]==2'b00)               ? (20'd6 *CLK_EN):   //  6ms
+           (cmd[1:0]==2'b01)               ? (20'd12*CLK_EN):   // 12ms
+           (MODEL == 2 && cmd[1:0]==2'b10) ? (20'd2 *CLK_EN):   //  2ms
+           (cmd[1:0]==2'b10)               ? (20'd20*CLK_EN):   // 20ms
+           (MODEL == 2)                    ? (20'd3 *CLK_EN):   //  3ms
+                                             (20'd30*CLK_EN);   // 30ms
+reg  [19:0] phys_rate_cnt = 20'd0;   // clk8m ticks; the Type-I FSM waits while not 0
 
 // MEGA65 (#244): physical Write Sector / Write Track. A write op is issued on the
 // read-op channel (phys_rd_op 100 / 101) with the same seq tag, pending latch and
@@ -835,6 +859,7 @@ always @(posedge clkcpu) begin : label2
 		phys_rnf_l <= 1'b0; phys_crc_l <= 1'b0; phys_del_l <= 1'b0;
 		phys_step_tally <= 8'd0;
 		phys_t1_min_cnt <= 14'd0;
+		phys_rate_cnt   <= 20'd0;
 		phys_step_ack_serviced <= phys_step_ack_c;
 		phys_rd_done_serviced  <= phys_rd_done_c_d2;
 		// MEGA65 (#244): physical write engine reset (phys-only registers)
@@ -872,6 +897,10 @@ always @(posedge clkcpu) begin : label2
 		if(phys_t1_min_cnt != 0)
 			phys_t1_min_cnt <= phys_t1_min_cnt - 14'd1;
 
+		// MEGA65 (#257): rate time of the last physical step (see declaration)
+		if(phys_rate_cnt != 0)
+			phys_rate_cnt <= phys_rate_cnt - 20'd1;
+
 		// just received a new command
 		if(cmd_rx) begin
 			busy <= 1'b1;
@@ -887,6 +916,14 @@ always @(posedge clkcpu) begin : label2
 			phys_step_busy    <= 1'b0;
 			phys_reissue      <= 1'b0;
 			phys_step_tally   <= 8'd0;
+			// MEGA65 (#257): no rate time survives into the next command, and a
+			// Type-I command starts by evaluating itself. A Force Interrupt can
+			// leave seek_state at 1 (waiting for the acknowledge), 2 (rate time
+			// of a Step) or 3 (minimum busy time); without this the next Type-I
+			// command would start there: step in the old direction, or finish
+			// without stepping. Image mode keeps the upstream behavior.
+			phys_rate_cnt     <= 20'd0;
+			if (phys_mode) seek_state <= 2'd0;
 			// MEGA65 (#244): ... including the physical write engine
 			phys_wr_op        <= 1'b0;
 			phys_wr_active    <= 1'b0;
@@ -967,6 +1004,11 @@ always @(posedge clkcpu) begin : label2
 						irq_set <= 1'b1; // emit irq when command done
 					end
 				end else
+				if (phys_mode && phys_rate_cnt != 0) begin
+					// MEGA65 (#257): the rate time of the last step runs (see the
+					// phys_rate_cnt declaration): no evaluation, no next step, no
+					// verify and no end of the command before it has passed.
+				end else
 				// evaluate command
 				case (seek_state)
 				0: begin
@@ -1019,10 +1061,14 @@ always @(posedge clkcpu) begin : label2
 					if (phys_mode) begin
 						// MEGA65 (#90): one acknowledged physical STEP. Do not advance the
 						// seek FSM here -- the synced step-ack (central block) does that.
+						// MEGA65 (#257): the rate time of this step starts with the
+						// request; loaded 2 short, the next request (state 0, then 1)
+						// comes phys_rate_ticks clk8m ticks after this one.
 						if (!phys_step_busy) begin
 							phys_step_outward <= step_dir;          // 1 = toward track 0
 							phys_step_req_tgl <= ~phys_step_req_tgl;
 							phys_step_busy    <= 1'b1;
+							phys_rate_cnt     <= phys_rate_ticks - 20'd2;
 							if (phys_step_tally != 8'd255)
 								phys_step_tally <= phys_step_tally + 8'd1;
 							// update the track register (same U-flag rules as the image path)
