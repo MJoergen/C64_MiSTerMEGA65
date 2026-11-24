@@ -18,8 +18,9 @@
 //   * every sd_rd / sd_wr request with its LBA and every ack edge,
 //   * every DRQ and INTRQ edge,
 //   * the 512 bytes the backend received for each SD write.
-// The transcript of the pre-change fdc1772.v (submodule commit aa353e1) is
-// recorded next to this bench as tb_fdc1772_image_golden.txt; the transcript
+// The transcript of the pre-change fdc1772.v (submodule commit aa353e1) for
+// the whole sequence below is recorded next to this bench as
+// tb_fdc1772_image_golden.txt; the transcript
 // of the changed fdc1772.v must be BYTE-IDENTICAL (cmp). With -DFDC_WR_PORTS
 // the bench also connects the #244 write ports of the changed fdc1772.v and,
 // with +wrnoise, drives them with pseudo-random levels and strobes the whole
@@ -35,6 +36,14 @@
 //   $CBF4 poll -- the bench bounds that poll and records it), Force
 //   Interrupt $D0, Read Sector $88 of the written sector (512 bytes, checked
 //   against the written data).
+// Then the Type I commands with steps (issue #257), each followed by a read
+// of the track register: Seeks of several steps with the rate codes 00, 01
+// and 11 ($18, $19, $1B), Step In $58, Step Out $78, Step $38, the ROM's
+// Step In $48 and Step Out $68, a Restore $08 over five cylinders; a Force
+// Interrupt in the rate time of the second step of a Seek, then a Step In;
+// a Force Interrupt in the rate time of a Step In, then a Step Out; a Force
+// Interrupt in the rate time of the first step of a Seek, then a Read Sector
+// on the cylinder it reached; a Restore back to cylinder 0.
 //
 // Run (from a scratch directory; ID = this directory):
 //   python3 -I $ID/tb_floppy_iverilog.py $ID/floppy.v > floppy_iverilog.v
@@ -389,7 +398,7 @@ module tb_fdc1772_image_golden;
 	reg [1023:0] tname;
 
 	initial begin
-		#400_000_000;
+		#1_000_000_000;
 		$display("FAIL: global timeout");
 		$fatal(1, "global timeout");
 	end
@@ -465,6 +474,54 @@ module tb_fdc1772_image_golden;
 		bad = 0;
 		for (i = 0; i < 512; i = i + 1) if (rbuf[i] !== wbuf[i]) bad = bad + 1;
 		$display("info: Read Sector got %0d bytes, %0d mismatching the written data, status=%02x", rcnt, bad, st);
+
+		// Type I commands with steps (issue #257). Each command is followed by
+		// a read of the track register; the transcript records the busy polls,
+		// so the time of every step train is in it.
+		// Seeks of several steps with three rate codes (00 6 ms, 01 12 ms, 11 3 ms)
+		cyc(3); bus_wr(REG_DATA, 8'd5); cyc(4);
+		rom_cmd(8'h18, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		cyc(3); bus_wr(REG_DATA, 8'd8); cyc(4);
+		rom_cmd(8'h19, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		cyc(3); bus_wr(REG_DATA, 8'd6); cyc(4);
+		rom_cmd(8'h1B, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		// the Step commands: Step In, Step Out, Step (u = 1), and the ROM's $48, $68 (u = 0)
+		rom_cmd(8'h58, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		rom_cmd(8'h78, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		rom_cmd(8'h38, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		rom_cmd(8'h48, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		rom_cmd(8'h68, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		// a Restore over several cylinders
+		rom_cmd(8'h08, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		// a Force Interrupt during a Seek of six steps (in the rate time of the
+		// second step), then a Step In (u = 1: track register and head agree)
+		cyc(3); bus_wr(REG_DATA, 8'd6); cyc(4);
+		rom_cmd(8'h18, 20); cyc(14000);
+		cyc(2); cyc(3); bus_wr(REG_CMDSTATUS, 8'hD0); cyc(251);
+		rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		rom_cmd(8'h58, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		// a Force Interrupt in the rate time of a Step In, then a Step Out
+		rom_cmd(8'h58, 20); cyc(4000);
+		cyc(2); cyc(3); bus_wr(REG_CMDSTATUS, 8'hD0); cyc(251);
+		rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		rom_cmd(8'h78, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		// a Force Interrupt during a Seek of three steps outward (in the rate
+		// time of its first step), then a Read Sector on the cylinder it reached:
+		// the sector two after the one under the head, so that it comes soon
+		cyc(3); bus_wr(REG_DATA, 8'd0); cyc(4);
+		rom_cmd(8'h18, 20); cyc(4000);
+		cyc(2); cyc(3); bus_wr(REG_CMDSTATUS, 8'hD0); cyc(251);
+		rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		cyc(3); bus_wr(REG_SECTOR, (dut.fd_sector >= 5'd9) ? dut.fd_sector - 5'd7 : dut.fd_sector + 5'd2);
+		cyc(40);
+		rom_cmd(8'h88, 20);
+		rom_rloop(512);
+		rom_status(st);
+		$display("info: steps: Read Sector on cylinder %0d got %0d bytes, status=%02x", rr, rcnt, st);
+		if (rcnt != 512) errors = errors + 1;
+		// back to cylinder 0
+		rom_cmd(8'h08, 20); rom_status(st); cyc(3); bus_rd(REG_TRACK, rr);
+		tr_flush;
 		$fwrite(tf, "%0d END read-back mismatches=%0d\n", cycn, bad);
 		$fclose(tf);
 		if (rcnt != 512 || bad != 0) errors = errors + 1;

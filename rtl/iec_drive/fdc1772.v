@@ -278,11 +278,16 @@ reg         phys_cmd_clear = 1'b0;  // 1-cycle: phys command accepted -> clear D
 reg         phys_set_sector;        // Read Address: write phys_c_l into sector reg
 reg  [7:0]  phys_step_tally;        // steps issued by the current command (RESTORE bound)
 
-// MEGA65 (#90 delivery v2): DISK-PACED presentation. One DD MFM byte-time is
-// 32 us = 252 clk8m_en ticks (~7.88 MHz); the pace counter spaces byte
-// presentations exactly like the real WD1772 moves bytes from its shift
-// register into the data register -- independent of the drive CPU. The pres
-// counter and lost flag are per-op diagnostics/status (never gate completion).
+// MEGA65 (#90 delivery v2): DISK-PACED presentation. The pace counter spaces
+// byte presentations like the real WD1772 moves bytes from its shift register
+// into the data register -- independent of the drive CPU. One DD MFM
+// byte-time is 32 us (256 ticks of the WD clock); PHYS_PACE_TICKS = 252 ticks
+// of clk8m_en, which is 8.000 MHz in the core (every second tick of the
+// drive's 16 MHz clock enable), are 31.5 us = 63 cycles of the 2 MHz drive
+// CPU, 1.6 % less than a byte-time (the worst-case latency of the ROM's
+// loop at $C969 is 34 cycles, doc/dev-fdd/rom_emu/README.md of C64MEGA65).
+// The pres counter and lost flag are per-op diagnostics/status (never gate
+// completion).
 localparam [7:0] PHYS_PACE_TICKS = 8'd252;
 reg  [7:0]  phys_pace_cnt = 8'd0;   // clk8m ticks until the next presentation (0 = expired)
 reg  [10:0] phys_pres_cnt = 11'd0;  // bytes PRESENTED this op (diagnostics only)
@@ -316,11 +321,19 @@ reg  [13:0] phys_t1_min_cnt = 14'd0; // clk8m ticks; Type-I may not finish befor
 // controller has acknowledged the step. The acknowledge (3.03 ms after the
 // request, 4.03 ms after a reversal: direction setup, pulse and recovery of
 // the controller's step engine) stays the lower bound, so the pace is the
-// larger of the two. Every accepted command clears the count: on the WD1772
-// the rate delay is a part of the command, so a Force Interrupt ends it with
-// the command, and the next command starts at once. Same table as
-// step_rate_clk of the image path, 20 bits wide (step_rate_clk wraps in 16
-// bits for 12 ms and above).
+// larger of the two. With the acknowledge first, the count runs out R-1
+// clk8m ticks after the request (R = phys_rate_ticks): a Seek or Restore
+// spends one tick in state 0, so its next request and its verify come R
+// ticks after the request and its end R+1 ticks after it; a Step, Step In or
+// Step Out goes from the acknowledge to state 2, so it ends R ticks after its
+// request, but with V = 1 its verify is requested after R-1 ticks, one tick
+// (125 ns) before the rate time has passed (state 2 also waits for
+// phys_head_settled_c, which the controller raises 18 ms after the pulse, so
+// with the controller this cannot be seen). Every accepted command clears
+// the count: on the WD1772 the rate delay is a part of the command, so a
+// Force Interrupt ends it with the command, and the next command starts at
+// once. Same table as step_rate_clk of the image path, 20 bits wide
+// (step_rate_clk wraps in 16 bits for 12 ms and above).
 wire [19:0] phys_rate_ticks =
            (cmd[1:0]==2'b00)               ? (20'd6 *CLK_EN):   //  6ms
            (cmd[1:0]==2'b01)               ? (20'd12*CLK_EN):   // 12ms
@@ -391,7 +404,7 @@ wire phys_wr_drq_ok = phys_mode && phys_wr_accept && phys_wr_feed_c && !phys_wr_
 // Deferring while the access is open fixes all three with one mechanism: the
 // presentation proceeds on the next eligible clk8m tick after the access
 // closes. The deferral is bounded by the bus access length (~16 clkcpu, i.e.
-// ~0.5 us versus the 32 us pace) -- still disk-time-bounded, NOT consumption-
+// ~0.5 us versus the 31.5 us pace) -- still disk-time-bounded, NOT consumption-
 // coupled: it waits for the bus cycle to close, never for the byte to be
 // consumed (back-to-back data-register reads are always separated by opcode
 // fetches, which deassert the select). A short-select implementation can drop
@@ -918,8 +931,9 @@ always @(posedge clkcpu) begin : label2
 			phys_step_tally   <= 8'd0;
 			// MEGA65 (#257): no rate time survives into the next command, and a
 			// Type-I command starts by evaluating itself. A Force Interrupt can
-			// leave seek_state at 1 (waiting for the acknowledge), 2 (rate time
-			// of a Step) or 3 (minimum busy time); without this the next Type-I
+			// leave seek_state at 1 (waiting for the acknowledge), 2 (the rate
+			// time of a Step; the settle time and the verify of a command with
+			// V = 1) or 3 (minimum busy time); without this the next Type-I
 			// command would start there: step in the old direction, or finish
 			// without stepping. Image mode keeps the upstream behavior.
 			phys_rate_cnt     <= 20'd0;
@@ -1007,7 +1021,7 @@ always @(posedge clkcpu) begin : label2
 				if (phys_mode && phys_rate_cnt != 0) begin
 					// MEGA65 (#257): the rate time of the last step runs (see the
 					// phys_rate_cnt declaration): no evaluation, no next step, no
-					// verify and no end of the command before it has passed.
+					// verify and no end of the command before the count has run out.
 				end else
 				// evaluate command
 				case (seek_state)
@@ -1839,7 +1853,7 @@ always @(posedge clkcpu) begin : label4
 	if (phys_wr_drq_ok) drq_set <= 1'b1;
 
 	// MEGA65 (#90): physical read -- CRC-GATED, DISK-PACED byte presentation.
-	// Every PHYS_PACE_TICKS clk8m ticks (one DD MFM byte-time, ~32 us) the head
+	// Every PHYS_PACE_TICKS clk8m ticks (31.5 us, about one DD MFM byte-time) the head
 	// of the external read FIFO is popped into the data register and DRQ is
 	// raised -- exactly like the real WD1772, which moves a byte from its shift
 	// register into the data register at disk pace no matter what the host does.

@@ -139,11 +139,18 @@
 //       Step Out (reported: the controller loses that request); the verify
 //       option; with +long a Restore that runs into its bound of 255 steps.
 //       No request edge is lost by the controller outside of that one case.
+//   (26) the verify option with the head settle of the mock shortened to
+//       1 ms, so that the rate time is the bound: the verify of a Seek comes
+//       exactly one rate time after its last step request (codes 01 and 00),
+//       that of a Step In one tick less (as fdc1772.v states), and with code
+//       11 right after the acknowledge of a reversal; a Force Interrupt in the
+//       rate time of a Seek followed by a Read Sector (no further step, the
+//       read request at once, byte-exact).
 //
 // Run:
 //   iverilog -g2012 -o tb.vvp tb_fdc1772_physical.sv fdc1772.v iecdrv_misc.sv
 //   vvp tb.vvp        (nonzero exit / $fatal on any mismatch)
-//   vvp tb.vvp +only25        group (25) alone
+//   vvp tb.vvp +only25        group (25) alone (+only26: group (26); both: the two)
 //   vvp tb.vvp +long          with the 255-step Restore (1.5 s more)
 //   vvp tb.vvp +stopfail      end at the first failure (mutant runs)
 //
@@ -668,7 +675,7 @@ module tb_fdc1772_physical;
 	localparam integer BE_LOW    = 200;       // G_STEP_LOW_CYC
 	localparam integer BE_REC    = 150000;    // G_STEP_REC_CYC
 	localparam integer BE_REV    = 200000;    // G_STEP_REV_CYC
-	localparam integer BE_SETTLE = 900000;    // G_SETTLE_CYC
+	integer    BE_SETTLE = 900000;           // G_SETTLE_CYC (group 26 shortens it)
 	reg [1:0]  step_st = 0;          // 0 idle, 1 setup, 2 pulse, 3 recovery
 	integer    step_cnt = 0;
 	reg        step_dir_be = 0, step_rev_be = 0;
@@ -1636,10 +1643,10 @@ module tb_fdc1772_physical;
 		repeat (8) @(posedge clkcpu);
 		exp_fin = 0;
 
-		// +only25 runs the step-rate group (25) alone; the groups (1) to (24)
-		// are this named block
+		// +only25 and +only26 run the groups (25) and (26) alone (both: the
+		// two of them); the groups (1) to (24) are this named block
 		begin : g_1_24
-		if ($test$plusargs("only25")) disable g_1_24;
+		if ($test$plusargs("only25") || $test$plusargs("only26")) disable g_1_24;
 
 		// ------------- (1) REGISTER-INIT READBACK (ROM $C343 pattern) -------------
 		// The DOS power-up self test writes $FF..$01 to the WD track/sector/data
@@ -2472,6 +2479,9 @@ module tb_fdc1772_physical;
 		expect_eq(viol_drq_feedraw, 0, "(24) DRQ never high more than 8 clkcpu after feed fell");
 		end // g_1_24
 
+		begin : g_25
+		if ($test$plusargs("only26") && !$test$plusargs("only25")) disable g_25;
+
 		// ------------- (25) STEP RATE OF THE TYPE-I COMMANDS -------------
 		// The steps of a Type-I command follow its rate bits, the acknowledge of
 		// the controller is the lower bound, and BUSY of a command with n steps
@@ -2582,7 +2592,8 @@ module tb_fdc1772_physical;
 		chk(head === 11, "(25f)", "head at cylinder 11");
 
 		// 25g: Force Interrupt in the rate time of a Seek (12 ms), then a
-		// Type-II command: the Seek stops after its second step, the Read
+		// Type III command (Read Address; 26e has a Type II command): the
+		// Seek stops after its second step, the Read
 		// Address starts at once and is byte-exact
 		cpu_write(REG_DATA, 8'd14);
 		r0 = n_req;
@@ -2632,8 +2643,9 @@ module tb_fdc1772_physical;
 		t1_run(8'h0B, 1000, "(25h) home");
 		chk(head === 0, "(25h)", "head at track 0 after the home Restore");
 
-		// 25i: verify option: the verify op starts after the rate time and
-		// after the head has settled (18 ms after the last pulse)
+		// 25i: verify option with the head settle of the controller (18 ms
+		// after the last pulse), which here dominates the rate time; group 26
+		// shortens the settle and checks the rate time
 		cpu_write(REG_DATA, 8'd2);
 		t1_run(8'h1C, 200, "(25i) seek+V 0-2");
 		exp_fin = exp_fin + 1;
@@ -2641,7 +2653,7 @@ module tb_fdc1772_physical;
 		chk(op_rdreq === 3'b010, "(25i)", "a verify op was requested");
 		$display("info: (25i) verify request %0d ns after the last step request, %0d ns after its pulse",
 		         t_rdreq - t_req[r0 + 1], t_rdreq - t_be_pulse);
-		chk(t_rdreq - t_be_pulse >= BE_SETTLE * 20 && t_rdreq - t_req[r0 + 1] >= R6_NS, "(25i)", "verify after the settle time and after the rate time");
+		chk(t_rdreq - t_be_pulse >= BE_SETTLE * 20, "(25i)", "verify after the settle time (18 ms after the pulse)");
 		cpu_read(REG_CMDSTATUS, status);
 		chk(status[4] === 1'b0, "(25i)", "no seek error after the verify");
 
@@ -2658,6 +2670,84 @@ module tb_fdc1772_physical;
 		end
 
 		chk(be_step_lost === u, "(25)", "no request lost by the controller outside of (25h)");
+		end // g_25
+
+		begin : g_26
+		if ($test$plusargs("only25") && !$test$plusargs("only26")) disable g_26;
+
+		// ------------- (26) VERIFY OPTION: AFTER THE RATE TIME -------------
+		// With the head settle of the mock at 1 ms the settle no longer hides
+		// the rate time: the verify of a command with V = 1 waits for the rate
+		// time of its last step. As fdc1772.v states at phys_rate_cnt: a Seek or
+		// Restore requests it R ticks after the step request, a Step, Step In
+		// or Step Out after R-1 ticks; where the acknowledge is longer than the
+		// rate time, right after the acknowledge.
+		$display("--- (26) VERIFY OPTION: after the rate time (head settle of the mock at 1 ms) ---");
+		k = be_step_lost;
+		BE_SETTLE = 50000;
+		t1_run(8'h0B, 1000, "(26) home");
+		// 26a: Seek with V = 1, code 01 (12 ms), one step
+		cpu_write(REG_DATA, 8'd1);
+		t1_run(8'h1D, 200, "(26a) seek+V r01");
+		exp_fin = exp_fin + 1;
+		chk(nst === 1 && op_rdreq === 3'b010 && t_rdreq > t_req[r0], "(26a)", "one step, then a verify op");
+		$display("info: (26a) verify request %0d ns after the step request, %0d ns after its pulse; BUSY %0d ns",
+		         t_rdreq - t_req[r0], t_rdreq - t_be_pulse, busy_ns);
+		chk(t_rdreq - t_req[r0] === R12_NS, "(26a)", "verify exactly one rate time (12 ms) after the step request");
+		// 26b: Step In with V = 1, code 01: from the acknowledge to state 2
+		t1_run(8'h4D, 200, "(26b) step in+V r01");
+		exp_fin = exp_fin + 1;
+		chk(nst === 1 && op_rdreq === 3'b010 && t_rdreq > t_req[r0], "(26b)", "one step, then a verify op");
+		$display("info: (26b) verify request %0d ns after the step request, %0d ns after its pulse; BUSY %0d ns",
+		         t_rdreq - t_req[r0], t_rdreq - t_be_pulse, busy_ns);
+		chk(t_rdreq - t_req[r0] === R12_NS - TICK_NS, "(26b)", "verify one rate time (12 ms) less one tick after the step");
+		// 26c: Seek with V = 1, code 00, two steps (the track register is 1:
+		// the Step In of 26b has u = 0)
+		cpu_write(REG_DATA, 8'd3);
+		t1_run(8'h1C, 200, "(26c) seek+V r00");
+		exp_fin = exp_fin + 1;
+		chk(nst === 2 && op_rdreq === 3'b010 && t_rdreq > t_req[r0 + 1], "(26c)", "two steps, then a verify op");
+		$display("info: (26c) verify request %0d ns after the last step request; BUSY %0d ns", t_rdreq - t_req[r0 + 1], busy_ns);
+		chk(t_req[r0 + 1] - t_req[r0] === R6_NS, "(26c)", "steps one rate time (6 ms) apart");
+		chk(t_rdreq - t_req[r0 + 1] === R6_NS, "(26c)", "verify exactly one rate time (6 ms) after the last step request");
+		// 26d: Step Out with V = 1, code 11 (3 ms): the acknowledge (here of a
+		// reversal, 4.03 ms) is longer than the rate time and comes first
+		t1_run(8'h6F, 200, "(26d) step out+V r11");
+		exp_fin = exp_fin + 1;
+		chk(nst === 1 && op_rdreq === 3'b010 && t_rdreq > t_req[r0], "(26d)", "one step, then a verify op");
+		$display("info: (26d) verify request %0d ns after the step request; BUSY %0d ns", t_rdreq - t_req[r0], busy_ns);
+		chk(t_rdreq - t_req[r0] >= REV_NS && t_rdreq - t_req[r0] <= REV_NS + 1500, "(26d)", "verify right after the acknowledge of the reversal (4.03 ms)");
+		cpu_read(REG_CMDSTATUS, status);
+		chk(status[4] === 1'b0, "(26)", "no seek error after the verifies");
+		// 26e: Force Interrupt in the rate time of a Seek (12 ms), then a
+		// Type II command (Read Sector): no further step, the read request
+		// follows the command at once, 512 bytes
+		cpu_write(REG_DATA, 8'd6);
+		r0 = n_req;
+		cpu_write(REG_CMDSTATUS, 8'h19);
+		wait_busy(1'b1, "(26e) seek r01");
+		wait (n_req == r0 + 1);
+		#(t_req[r0] + 5_000_000 - $time);
+		chk(fdc_busy === 1'b1 && n_req == r0 + 1, "(26e)", "Seek BUSY 5 ms after its first step, no second (rate time)");
+		cpu_write(REG_CMDSTATUS, 8'hD0);
+		wait_busy(1'b0, "(26e) FI");
+		cpu_write(REG_SECTOR, 8'h01);
+		cpu_write(REG_CMDSTATUS, 8'h80);
+		wait_busy(1'b1, "(26e) read sector");
+		rxcnt = 0;
+		rom_drain(40000, "(26e) read sector");
+		exp_fin = exp_fin + 1;
+		chk(op_rdreq === 3'b000 && t_rdreq >= t_wd_busy_rise && t_rdreq - t_wd_busy_rise <= 2000, "(26e)",
+		    "the Read Sector request follows the command at once");
+		bad = 0;
+		for (i = 0; i < 512; i = i + 1)
+			if (rxbuf[i] !== pat(i[9:0])) bad = bad + 1;
+		chk(rxcnt === 512 && bad === 0, "(26e)", "Read Sector: 512 bytes, byte-exact");
+		chk(n_req === r0 + 1, "(26e)", "no further step of the interrupted Seek");
+		BE_SETTLE = 900000;
+		t1_run(8'h0B, 1000, "(26) home again");
+		chk(be_step_lost === k, "(26)", "the controller lost no request");
+		end // g_26
 
 		// -------------------- verdict --------------------
 		repeat (10) @(posedge clkcpu);
