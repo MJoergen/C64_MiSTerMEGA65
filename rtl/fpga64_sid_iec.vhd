@@ -59,6 +59,8 @@
 --   of a BA-low cycle to an active DMA master, like ba_dma, so that main.vhd
 --   can serve a MOS 8726 REC in the cycles in which a real C64 still answers
 --   the bus (see the port comment)
+-- * A CPU write to $0000/$0001 stores the byte of the VIC-II's last fetch in
+--   the RAM underneath instead of the CPU's byte, like a real C64 (see ramDout)
 --
 -- -----------------------------------------------------------------------
 
@@ -917,7 +919,13 @@ port map (
 cass_motor <= cpuIO(5);
 cass_write <= cpuIO(3);
 
-ramDout <= cpuDo;
+-- 12/13/26 by sy2002: A CPU write to $0000 or $0001 goes into the port of the 6510. The 6510 does not
+-- drive the data bus in such a cycle, but it puts out the address and pulls R/W low, so the RAM cell
+-- underneath is written with what the bus still holds from the first half of the cycle: the byte that
+-- the VIC-II fetched (lastVicDi). A DMA write (REU, cartridge) drives the bus itself and is stored as
+-- it is. https://github.com/MJoergen/C64MEGA65/issues/272; the same line as in the pull request 241
+-- of upstream MiSTer (https://github.com/MiSTer-devel/C64_MiSTer/pull/241).
+ramDout <= lastVicDi when cpuAddr(15 downto 1) = 0 and dma_active = '0' else cpuDo;
 ramAddr <= systemAddr;
 ramWE   <= systemWe when sysCycle >= CYCLE_CPU0 else '0';
 
