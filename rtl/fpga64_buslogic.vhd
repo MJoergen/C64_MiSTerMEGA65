@@ -518,7 +518,8 @@ begin
 	-- a write, e.g. to the Ultimax ROMH area $E000-$FFFF, reaches the cartridge twice: at the
 	-- falling edge of PHI2 of the waiting cycle and again in the clean cycle.
 	-- Only CPU accesses are affected: their chip selects are set only while cpuHasBus = '1', i.e.
-	-- from CYCLE_CPU0 to CYCLE_CPUF, and there io_enable is always '1' while turbo is off. In SIMCRT
+	-- from CYCLE_CPU0 to CYCLE_CPUF, and there io_enable is always '1' while turbo is off (after the
+	-- first cycle that follows the configuration of the FPGA, in which the CPU is in reset). In SIMCRT
 	-- mode, the BRAM cache serves ROML and ROMH in the turbo slots, too, so both stay ungated there.
 	-- cs_UMAXromH (VIC-II fetches) stays as it is. cs_UMAXnomap stays ungated, too: this area has
 	-- no strobe on the port, and main.vhd needs the signal to keep its data bus driver off while a

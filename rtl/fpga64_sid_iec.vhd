@@ -55,6 +55,10 @@
 --   access are gated (fpga64_buslogic.vhd), and the new output cpu_deferred
 --   lets main.vhd keep R/W of a waiting access off the expansion port
 -- * A CPU write to $FF00 (REU trigger) is never turbo-eligible
+-- * New input dma_grace (MJoergen/C64MEGA65 issue #259): grants the CPU half
+--   of a BA-low cycle to an active DMA master, like ba_dma, so that main.vhd
+--   can serve a MOS 8726 REC in the cycles in which a real C64 still answers
+--   the bus (see the port comment)
 --
 -- -----------------------------------------------------------------------
 
@@ -147,8 +151,10 @@ port(
 	dma_din     : out unsigned(7 downto 0);
 	dma_we      : in  std_logic := '0';
 	-- 11/03/26 by sy2002, issue #259: a hardware DMA master (MOS 8726 REC in the Commodore REUs)
-	-- still completes one write in the first cycle after BA has dropped. main.vhd asserts
-	-- dma_grace for exactly that cycle so that it is served like a normal CPU-phase DMA cycle.
+	-- keeps accessing the bus in the first BA-low cycles, in which a real C64 still answers it
+	-- (AEC high). main.vhd (cart_dma_ba_proc) asserts dma_grace for these cycles, at most three
+	-- after a served access (one write after a fetch's write, up to three reads otherwise), so
+	-- that they are served like a normal CPU-phase DMA cycle.
 	dma_grace   : in  std_logic := '0';
 	irq_ext_n   : in  std_logic := '1';
 
@@ -944,7 +950,8 @@ ramCE   <= cs_ram when (sysCycle = CYCLE_VIC0 or cpu_cyc = '1') and (romL = '0' 
 -- (while PHI2 is low, aec = '1' and the port shows the VIC-II address), and the data must
 -- be valid about 410 ns later (CPU1 to CPUD), instead of only 30 to 280 ns after an access
 -- in a turbo slot. With turbo off, io_enable is always '1' at CPUC, so the clause is
--- unchanged. ramCE above keeps cs_ram.
+-- unchanged (the one exception is the first cycle after the configuration of the FPGA: there
+-- io_enable is still '0', while the CPU is in reset). ramCE above keeps cs_ram.
 cpu_cyc <= '1' when
 				(sysCycle = CYCLE_CPU0 and turbo_m(0) = '1' and cs_turbo_eligible = '1' ) or
 				(sysCycle = CYCLE_CPU4 and turbo_m(1) = '1' and cs_turbo_eligible = '1' ) or
@@ -961,7 +968,8 @@ cpu_cyc <= '1' when
 -- off the port, e.g. for the Ultimax unmapped area, which has no strobe. Otherwise a cartridge
 -- that samples R/W at the falling edge of PHI2 would see such a write twice: in the waiting
 -- cycle and in the clean cycle. With turbo off, cpuHasBus = '1' only from CYCLE_CPU0 to
--- CYCLE_CPUF, where io_enable is always '1', so cpu_deferred is constantly '0'.
+-- CYCLE_CPUF, where io_enable is always '1', so cpu_deferred is constantly '0' (in the first
+-- cycle after the configuration of the FPGA io_enable is still '0', but so is cpuHasBus).
 cpu_deferred <= '1' when cpuHasBus = '1' and io_enable = '0' and cs_turbo_eligible = '0' else '0';
 				
 process(clk32)
