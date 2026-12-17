@@ -1,167 +1,65 @@
 //
 // tb_fdc1772_physical.sv
 //
-// Self-checking Icarus Verilog (-g2012) testbench for the MEGA65 physical
-// internal 1581 read branch of fdc1772.v (issue #90, delivery v2).
+// Test bench (Icarus Verilog, -g2012) for physical mode of fdc1772.v: the WD1772 model working with
+// the internal floppy drive of the MEGA65 (MJoergen/C64MEGA65#90, #244 and #257).
 //
-// It instantiates fdc1772 with phys_mode=1 and stands in for the VHDL
-// physical_1581_controller + physical_1581_rdfifo with:
-//   * an empty `floppy` STUB (image-mode mechanics; must be inert here),
-//   * a mock backend on a separate 50 MHz-ish clock (clk_be) that answers the
-//     flat toggle ABI with the delivery-v2 discipline: it acks Type-I steps,
-//     samples the request SEQUENCE TAG at acceptance, latches a request that
-//     arrives while it is busy (pending latch, latest edge wins, cleared by
-//     cancel), streams Read Sector / Read Address bytes into a real Gray-code
-//     async FIFO (an SV port of physical_1581_rdfifo, so the data path
-//     genuinely crosses clk_be -> clkcpu) and toggles rd_done with the
-//     accepted op's tag on phys_rd_done_seq -- aborted ops complete with
-//     THEIR OWN tag,
-//   * the real iecdrv_sync (from iecdrv_misc.sv) inside the DUT for the CDC.
+// fdc1772 runs with phys_mode = 1. A mock backend on its own clock (clk_be, about 50 MHz) stands in
+// for physical_1581_controller.vhd: it acknowledges a step 3.028 ms after the request (4.028 ms
+// after a change of direction) and reports the head settled 18 ms after the pulse, takes the tag of
+// a request, latches a request that comes while it is busy, pushes the bytes of Read Sector and Read
+// Address into an SV copy of physical_1581_rdfifo (Gray pointers, a real clock domain crossing),
+// takes written bytes out of an SV copy of physical_1581_wfifo and answers with a done that carries
+// the tag of its request. The floppy module of the image path is a dead stub. The CPU side polls
+// like the 1581 ROM ($CD17: BUSY first, DRQ second) with bus cycles of 16 clkcpu. For the writes
+// one 6502 cycle of the bench is 0.96 us and a byte on the disk 64 of them, the ratio of the
+// hardware, on which the margins of the ROM loops depend.
 //
-// Verified delivery-v2 behavior (all with the REAL 1581 ROM's polling idiom,
-// $CD17: poll BUSY FIRST, DRQ second, exit the moment busy reads 0, and with
-// realistic multi-clkcpu CPU access cycles):
-//   (1) register-init readback: the ROM power-up self test pattern ($C343,
-//       $FF..$01 into track/sector/data, verify every readback);
-//   (2) Read Address reply 6 bytes BYTE-EXACT incl. the ROM's software
-//       CCITT-CRC over the 6 bytes ($DA63, preset $B230, residue 0), and a
-//       Read Sector 512 bytes BYTE-EXACT;
-//   (3) stalled CPU mid-sector (> 2 byte-times): completion still occurs
-//       within a disk-time bound, LOST DATA appears in status bit 2, busy
-//       drops, and the NEXT op is byte-exact;
-//   (4) FIFO residue: stray bytes ahead of an op terminate it in bounded
-//       time; idle residue is eaten by the drain (drain-episode diag); the
-//       next op is byte-exact;
-//   (5) a non-Force-Interrupt command write while busy is IGNORED
-//       (phys_dbg_busycmd_tgl toggles; no register side effects);
-//   (6) after Force Interrupt mid-op, the cancelled op's late done is
-//       ignored via the sequence tag (phys_dbg_staledone_tgl toggles) and a
-//       fresh op completes byte-exact;
-//   (7) status NEVER shows the CRC and RNF bits together (continuous
-//       monitor; plus a forced crc+rnf completion from the backend proves
-//       the suppression belt);
-//   (8) busy-tail: after the last DRQ of a read, busy stays set for at
-//       least ~1 byte-time (polled and measured);
-//   (9) round 10 F3: a paced presentation that becomes due while the drive
-//       CPU has an OPEN 16-clkcpu read access to the data register is
-//       DEFERRED until the access closes -- no corrupted byte, no
-//       duplicate, no false LOST DATA (plus a continuous monitor: the data
-//       register never changes during any open CPU read of it);
-//   (10) round 10 F1: a Force Interrupt whose command strobe lands on the
-//       same clk8m tick as a deferred multi-sector reissue produces NO
-//       phantom operation (seq tag unchanged, the controller sees no new
-//       request) and the WD stays fully operational.
-//   (11) round 11 fix A: a ZERO-STEP Type-I command (SEEK or RESTORE whose
-//       target track is already current, no step pulses) must hold busy for
-//       the WD1772 minimum Type-I busy time (~1.5 ms) so the 1581 DOS command
-//       writer's wait-busy-SET poll at $CBFA (~3.5 us cadence) can see it --
-//       driven with the exact ROM idiom: busy is observed within 3 polls,
-//       stays set 1..3 ms (measured), completes with INTRQ (no hang), and a
-//       following Read Address is byte-exact. (Before the fix busy dropped
-//       after ~380 ns, invisible to the poll -> DOS error-recovery hang.)
-//   (12) CRC quarantine: a complete 512-byte backend capture whose final
-//       result is DATA CRC ERROR is drained without presenting a single byte
-//       or DRQ to the ROM; a following clean operation remains byte-exact.
-//   (13) short-select collision: if the WD data-register select is visible for
-//       only one clkcpu, its registered DRQ-clear pulse still defers a byte
-//       that becomes due on the following clk8m tick. No swallowed DRQ and no
-//       false LOST DATA are permitted.
-//
-// Physical WRITE (issue #244, milestone M2). The mock backend additionally
-// models the controller's write engine (spec 5.3/5.4): it accepts ops 100
-// (Write Sector) / 101 (Write Track), pops the bytes from an SV port of the
-// 4-deep write Gray FIFO (physical_1581_wfifo: write side clkcpu, read side
-// clk_be), raises feed / lost / busy levels and completes with the accepted
-// tag. Bench time scale: the drive CPU is modelled at one 6502 cycle = one
-// 16-clkcpu T65 bus cycle = 0.96 us (the bench clkcpu is ~16.6 MHz, half the
-// hardware clock), so the backend's write byte-time WRB is 64 such cycles
-// (61.44 us): the CPU-to-disk ratio of the hardware (64 cycles of 0.5 us per
-// 32 us byte) is kept exactly, which is what the ROM loops' margins depend on.
-// The WD's own timers (PHYS_T1_MIN_TICKS) run at the bench clk8m (~1.44 ms).
-// T65 write accesses are modelled as on hardware: the select is up for the
-// whole 16-clkcpu cycle and R/W is low only in its last clkcpu (ph2_f).
-//   (14) Write Sector with the ROM idiom: $CBF4 command writer (wait-busy-SET
-//       seen within 3 polls), the $C667 loop (busy first, DRQ second, one
-//       STA per DRQ, 2 pages), the $CD3F epilogue: status bits 6/4/3/2
-//       clear, the 512 popped bytes equal the bytes written, in order; then
-//       a second, back-to-back Write Sector (sector+1 via INC $6002) the way
-//       the side flush issues it;
-//   (15) FIFO-room DRQ: a CPU that writes the moment DRQ is seen never has
-//       more bytes outstanding than the FIFO depth (4), DRQ is never high
-//       while the FIFO is full, no push strobe is ever issued into a full
-//       FIFO, and the op is byte-exact;
-//   (16) first-byte abort: the CPU never writes -> RES_LOST_DATA, status bit 2
-//       alone, no byte popped, busy drops (no hang);
-//   (17) LOST DATA sticky: the CPU stalls > 4 byte-times mid-sector -> the
-//       lost level -> status bit 2 at completion, the op still completes
-//       with 512 slots (00 in the starved slot, the late bytes shifted), the
-//       next op is clean;
-//   (18) WP pre-check: phys_wprot = 1 -> status bit 6 alone, no request
-//       toggle, BUSY held >= the minimum busy time and seen by the $CBF4
-//       idiom, INTRQ, no hang; a controller-side RES_WRITE_PROTECTED that
-//       arrives together with rnf+crc still shows bit 6 ALONE and is held
-//       for the minimum busy time; then a normal write succeeds;
-//   (19) Force Interrupt mid-write: the backend sees the cancel, the
-//       cancelled op's late done is ignored by tag, DRQ is off, BUSY drops at
-//       once, the next op is clean;
-//   (20) busy outlives the writer: the backend toggles done while its writer
-//       busy level is still high -> BUSY stays set until the level falls;
-//       (23) is folded in: a non-FI command written during this write op is
-//       ignored (busycmd diag, no request, op completes byte-exact);
-//   (21) m = 1 Write Sector: sectors 9 and 10 are written with fresh tags
-//       (sector_inc + reissue), sector 11 ends the command with RNF alone;
-//   (22) Write Track: DRQ right after feed, tokens popped in order with the
-//       F7 double slot as a 2-byte-time pause, the stream ends at the
-//       modelled index, status clean;
-//   (24) continuous monitors over all groups: CRC and RNF never together;
-//       DRQ never high on a write op while the synced feed is 0 (and never
-//       more than 8 clkcpu after the raw feed fell); no push strobe into a
-//       full FIFO; DRQ never high while the FIFO is full; no write-FIFO
-//       residue is ever left behind at an op boundary.
-//
-// Step rate (issue #257). The mock backend steps like the controller's step
-// engine: it takes a request edge only while idle, acknowledges 3.028 ms
-// after it (4.028 ms after a reversal) and reports the head settled 18 ms
-// after the pulse.
-//   (25) the step requests of every Type-I command and its BUSY time: the
-//       distance between two requests is the rate time of the command
-//       (exact to the clk8m tick for the codes 00 and 01, 6 and 12 ms) or the
-//       acknowledge where that is longer (codes 10 and 11, 2 and 3 ms, and a
-//       reversal); BUSY of a command with n steps lasts n paces, of a
-//       command without a step the minimum busy time; a Seek, a Restore
-//       whose track 0 sensor answers only after the acknowledge (track 0 is
-//       examined after the rate time), single Step In / Step Out / Step, a
-//       reversal; a Force Interrupt in the rate time of a Step followed by a
-//       Step Out (steps at once, outward, one rate time), in the minimum
-//       busy time of a zero-step Seek followed by a Seek (steps), in the
-//       rate time of a Seek followed by a Read Address (no further step,
-//       byte-exact); a Force Interrupt before the acknowledge followed by a
-//       Step Out (reported: the controller loses that request); the verify
-//       option; with +long a Restore that runs into its bound of 255 steps.
-//       No request edge is lost by the controller outside of that one case.
-//   (26) the verify option with the head settle of the mock shortened to
-//       1 ms, so that the rate time is the bound: the verify of a Seek comes
-//       exactly one rate time after its last step request (codes 01 and 00),
-//       that of a Step In one tick less (as fdc1772.v states), and with code
-//       11 right after the acknowledge of a reversal; a Force Interrupt in the
-//       rate time of a Seek followed by a Read Sector (no further step, the
-//       read request at once, byte-exact).
+// Groups (each check names its group):
+//   (1)  register readback of the self test of the ROM ($C343)
+//   (2)  Read Address (6 bytes, CRC checked like the ROM at $DA63) and Read Sector, byte for byte
+//   (3)  a CPU stalled in the middle of a sector: LOST DATA, the end still comes, the next op is clean
+//   (4)  bytes left in the read FIFO are drained, the next op is clean
+//   (5)  a command other than Force Interrupt is ignored while BUSY
+//   (6)  the late done of a cancelled op is ignored by its tag
+//   (7)  CRC and RNF never together in the status (monitor, and a forced crc + rnf done)
+//   (8)  BUSY outlives the last DRQ of a read by a byte time
+//   (9)  no presentation into an open read of the data register (also a monitor)
+//   (10) a Force Interrupt on the tick of a multiple-sector reissue makes no phantom request
+//   (11) a Type I command without a step keeps BUSY for 1 to 3 ms, seen by the poll at $CBFA
+//   (12) a sector with a data CRC error is drained without a byte or a DRQ
+//   (13) a select of one clkcpu: its DRQ clear still defers the next byte
+//   (14) Write Sector with the loops of the ROM ($CBF4, $C667, $CD3F), then the next sector
+//   (15) DRQ means room in the write FIFO: never more than 4 bytes ahead, no push into a full FIFO
+//   (16) no first byte: RES_LOST_DATA, status bit 2 alone, nothing written
+//   (17) a stall in the middle of a write: LOST DATA, 512 slots written, the next op is clean
+//   (18) write protect: bit 6 alone, no request, BUSY for the minimum time; then a good write
+//   (19) Force Interrupt in the middle of a write
+//   (20) BUSY stays up until the writer is idle; (23) a command written meanwhile is ignored
+//   (21) Write Sector with m = 1: sectors 9 and 10, sector 11 ends with RNF
+//   (22) Write Track: the tokens in order, F7 takes two byte times, the end at the index
+//   (24) monitors over all groups: no DRQ without feed, no push into a full FIFO, no residue
+//   (25) step rate: the distance between step requests and the BUSY time of every Type I command,
+//        Force Interrupt in the rate time, the verify option, with +long a Restore of 255 steps.
+//        A Step Out right after a Force Interrupt that hit a running step is lost by the
+//        controller (a known limit): reported, not checked
+//   (26) verify with the head settle of the mock cut to 1 ms: the verify comes one rate time after
+//        the last step request (a Step In one tick earlier, as fdc1772.v says)
 //
 // Run:
 //   iverilog -g2012 -o tb.vvp tb_fdc1772_physical.sv fdc1772.v iecdrv_misc.sv
-//   vvp tb.vvp        (nonzero exit / $fatal on any mismatch)
-//   vvp tb.vvp +only25        group (25) alone (+only26: group (26); both: the two)
-//   vvp tb.vvp +long          with the 255-step Restore (1.5 s more)
-//   vvp tb.vvp +stopfail      end at the first failure (mutant runs)
+//   vvp tb.vvp                all groups, ends with "==== PASS" or "==== FAIL" (and a nonzero exit)
+//   vvp tb.vvp +only25        group 25 alone (+only26: group 26; both: the two)
+//   vvp tb.vvp +long          with the Restore of 255 steps (1.5 s more)
+//   vvp tb.vvp +stopfail      stop at the first failure (used by mutants_fdc1772.py)
 //
-// C64MEGA65 project, GPLv3.
+// done by sy2002 in 2026 and licensed under GPL v3
 //
 
 `timescale 1ns/1ps
 
 // ---------------------------------------------------------------------------
-// floppy STUB: image-mode mechanics only. In phys_mode it must never drive the
-// data path, so a dead stub (all outputs low) is exactly right.
+// floppy stub: the mechanics of the image path, which physical mode never uses
 // ---------------------------------------------------------------------------
 module floppy #(parameter CLK_EN = 8000) (
 	input        clk,
@@ -194,8 +92,8 @@ module floppy #(parameter CLK_EN = 8000) (
 endmodule
 
 // ---------------------------------------------------------------------------
-// Gray-code async FWFT FIFO (SV port of physical_1581_rdfifo). rd side native
-// clkcpu, wr side clk_be. rd_data always shows the head; rd_en pops it.
+// read FIFO: SV copy of physical_1581_rdfifo (Gray pointers, first word fall
+// through). Read side clkcpu, write side clk_be.
 // ---------------------------------------------------------------------------
 module tb_rdfifo #(parameter AW = 10) (
 	input            wr_clk, input wr_rst, input wr_en, input [7:0] wr_data, output wr_full,
@@ -242,10 +140,9 @@ module tb_rdfifo #(parameter AW = 10) (
 endmodule
 
 // ---------------------------------------------------------------------------
-// #244: Gray-code async FWFT write FIFO -- SV port of physical_1581_wfifo
-// (G_AW = 2: 4 entries). Write side native clkcpu (the drive), read side
-// clk_be (the controller); full and wr_level are computed in the write domain
-// (wr_level is conservative-high: it uses the 2-FF-synced read pointer).
+// write FIFO: SV copy of physical_1581_wfifo (4 entries). Write side clkcpu
+// (the drive), read side clk_be (the controller); full and wr_level are
+// computed on the write side with the synchronized read pointer.
 // ---------------------------------------------------------------------------
 module tb_wfifo #(parameter AW = 2) (
 	input            wr_clk, input wr_rst, input wr_en, input [7:0] wr_data,
@@ -310,7 +207,7 @@ module tb_fdc1772_physical;
 	localparam [2:0] RDOP_VERIFY       = 3'b010;
 	localparam [4:0] RES_OK            = 5'b00000;
 	localparam [4:0] RES_CANCELLED     = 5'b00111;
-	// #244 write vocabulary (physical_1581_pkg.vhd values)
+	// write op codes and results (values of physical_1581_pkg.vhd)
 	localparam [2:0] WROP_WRITE_SECTOR = 3'b100;
 	localparam [2:0] WROP_WRITE_TRACK  = 3'b101;
 	localparam [4:0] PRES_OK               = 5'b00000;
@@ -349,7 +246,7 @@ module tb_fdc1772_physical;
 	endfunction
 
 	integer errors = 0;
-	// +stopfail ends the run at the first failure (mutant runs)
+	// +stopfail ends the run at the first failure (for mutants_fdc1772.py)
 	always @(errors) if (errors > 0 && $test$plusargs("stopfail")) begin
 		$display("==== STOPFAIL: first failure @%0t ====", $time);
 		$fatal(1, "first failure (+stopfail)");
@@ -407,7 +304,7 @@ module tb_fdc1772_physical;
 	reg        phys_media_ready = 0, phys_index = 0, phys_track0 = 0;
 	reg        phys_wprot = 0, phys_change = 0, phys_motor_on = 0, phys_head_settled = 0;
 
-	// #244 phys write ABI
+	// write path of physical mode
 	wire       phys_wr_deleted, phys_wr_precomp, phys_wr_byte_wr;
 	wire [7:0] phys_wr_byte_data;
 	wire       wf_wr_full;
@@ -485,7 +382,7 @@ module tb_fdc1772_physical;
 		.phys_dbg_wr_drop_tgl(phys_dbg_wr_drop_tgl)
 	);
 
-	// #244: the production write FIFO geometry (physical_1581_wfifo G_AW = 2)
+	// the size of the write FIFO (physical_1581_wfifo, G_AW = 2)
 	tb_wfifo #(.AW(2)) wfifo (
 		.wr_clk(clkcpu), .wr_rst(~floppy_reset), .wr_en(phys_wr_byte_wr),
 		.wr_data(phys_wr_byte_data), .wr_full(wf_wr_full), .wr_level(wf_wr_level),
@@ -521,7 +418,7 @@ module tb_fdc1772_physical;
 	end
 
 	// -----------------------------------------------------------------------
-	// #244 write-path diagnostics and continuous monitors (24)
+	// write path: diagnostics and the monitors of group (24)
 	// -----------------------------------------------------------------------
 	integer cnt_wr_fin = 0, cnt_wr_wp = 0, cnt_wr_drop = 0;
 	reg d_wr_fin = 0, d_wr_wp = 0, d_wr_drop = 0;
@@ -597,9 +494,8 @@ module tb_fdc1772_physical;
 	end
 
 	// -----------------------------------------------------------------------
-	// (7) continuous invariant: the status register must NEVER show the CRC
-	// (bit 3) and RNF (bit 4) bits together -- the genuine 1581 DOS maps that
-	// combination to job SUCCESS via the $CD5A table hole.
+	// (7) monitor: the status never shows CRC (bit 3) and RNF (bit 4) together,
+	// the 1581 DOS would take that as success (table at $CD5A)
 	// -----------------------------------------------------------------------
 	integer crc_rnf_viol = 0;
 	always @(posedge clkcpu)
@@ -610,11 +506,9 @@ module tb_fdc1772_physical;
 		end
 
 	// -----------------------------------------------------------------------
-	// (9) continuous invariant (round 10 F3): the WD data register must NEVER
-	// change while the drive CPU has an OPEN READ access to it -- the T65
-	// latches cpu_dout at the CLOSING enable tick, so a mid-access change
-	// corrupts the byte read. (In this bench data_out only changes through the
-	// phys presentation or a CPU WRITE access, so any hit is a real violation.)
+	// (9) monitor: the data register never changes during an open read of the
+	// CPU (the T65 takes cpu_dout at the end of the access). Here data_out
+	// changes only by a presentation or a CPU write, so every hit is an error.
 	// -----------------------------------------------------------------------
 	wire mon_rd_open = cpu_sel && cpu_rw && (cpu_addr == REG_DATA);
 	integer data_mid_rd_viol = 0;
@@ -639,11 +533,9 @@ module tb_fdc1772_physical;
 			precommit_present_viol = precommit_present_viol + 1;
 
 	// -----------------------------------------------------------------------
-	// (10) round 10 F1 instrumentation: count clk8m ticks on which a deferred
-	// multi-sector reissue is pending in the SAME tick a Force Interrupt
-	// command strobe is active (the exact collision the reissue gate must
-	// suppress -- proves the test alignment really happened), and count the
-	// request edges the mock controller actually sees.
+	// (10) count the clk8m ticks with a pending reissue and a Force Interrupt
+	// strobe at the same time (proves that the test hit the collision), and
+	// the request edges that the mock controller sees
 	// -----------------------------------------------------------------------
 	integer fi_reissue_coll = 0;
 	always @(posedge clkcpu)
@@ -651,11 +543,10 @@ module tb_fdc1772_physical;
 			fi_reissue_coll = fi_reissue_coll + 1;
 
 	// -----------------------------------------------------------------------
-	// MOCK CONTROLLER BACKEND (clk_be). Delivery-v2 discipline: samples the
-	// request tag at acceptance, latches a request that arrives while busy
-	// (cleared by cancel), completes every op -- including cancelled ones --
-	// with a done toggle carrying the ACCEPTED op's tag on phys_rd_done_seq.
-	// Models a track-0 sensor via a head cylinder so Restore terminates.
+	// MOCK CONTROLLER (clk_be): takes the tag of a request, latches a request
+	// that comes while it is busy (a cancel clears it), ends every op, also a
+	// cancelled one, with a done that carries the tag of that op. A head
+	// cylinder drives the track 0 sensor, so that a Restore ends.
 	// -----------------------------------------------------------------------
 	wire be_stepreq_s, be_rdreq_s, be_cancel_s;
 	iecdrv_sync be_step_sync (clk_be, phys_step_req_tgl,  be_stepreq_s);
@@ -664,13 +555,10 @@ module tb_fdc1772_physical;
 
 	reg        be_stepreq_sd = 0, be_rdreq_sd = 0, be_cancel_sd = 0;
 	integer    head = 3;             // head cylinder; Restore steps to 0
-	// Step engine of the controller (physical_1581_controller, generics at
-	// 50 MHz): a request edge is taken only while the engine is idle (an edge
-	// that arrives while it works is lost, as in the controller's SI_IDLE);
-	// 24 us direction setup, 4 us STEP pulse (the head moves at its trailing
-	// edge), 3 ms recovery (4 ms after a reversal), then the acknowledge; the
-	// head settles 18 ms after the pulse. Acknowledge 3.028 ms after the
-	// request edge, 4.028 ms after a reversal.
+	// Step engine as in the controller: a request edge is taken only while the
+	// engine is idle (SI_IDLE), 24 us direction setup, 4 us pulse (the head
+	// moves at its end), 3 ms recovery (4 ms after a change of direction), then
+	// the acknowledge; the head settles 18 ms after the pulse.
 	localparam integer BE_SETUP  = 1200;      // G_DIR_SETUP_CYC
 	localparam integer BE_LOW    = 200;       // G_STEP_LOW_CYC
 	localparam integer BE_REC    = 150000;    // G_STEP_REC_CYC
@@ -710,7 +598,7 @@ module tb_fdc1772_physical;
 	reg [15:0] be_racrc = 0;
 	reg [7:0]  ra_c = 8'h03, ra_h = 8'h00, ra_r = 8'h01, ra_n = 8'h02;
 
-	// #244 write engine: knobs and state (clk_be)
+	// write engine: knobs and state (clk_be)
 	reg        be_wprot = 0;            // stimulus: the tab level the backend reports (phys_wprot)
 	reg        wr_force_wp = 0;         // stimulus: next write op completes RES_WRITE_PROTECTED
 	                                    //           with rnf+crc set, immediately (purity/min-busy belt)
@@ -776,7 +664,7 @@ module tb_fdc1772_physical;
 
 	always @(posedge clk_be) begin
 		fifo_wr_en   <= 1'b0;
-		wf_rd_en     <= 1'b0;                        // #244: write-FIFO pop strobe
+		wf_rd_en     <= 1'b0;                        // write FIFO pop strobe
 		if (be_wbusy_hold != 0) be_wbusy_hold <= be_wbusy_hold - 1;
 		be_stepreq_sd <= be_stepreq_s;
 		be_rdreq_sd   <= be_rdreq_s;
@@ -787,7 +675,7 @@ module tb_fdc1772_physical;
 		phys_media_ready  <= 1'b1;
 		phys_motor_on     <= 1'b1;
 		phys_head_settled <= settled_be;
-		phys_wprot        <= be_wprot;              // #244: tab stimulus (0 for groups 1-13)
+		phys_wprot        <= be_wprot;              // tab stimulus (0 for groups 1-13)
 		phys_change       <= 1'b0;
 
 		// ---- track 0 sensor: follows the head, tr00_lag cycles after a pulse ----
@@ -872,7 +760,7 @@ module tb_fdc1772_physical;
 				be_crc_bad <= crc_payload_req;
 				crc_payload_req <= 1'b0;
 				if (phys_rd_op[2]) begin
-					// #244: write op accepted -- payload, fresh per-op state
+					// write op accepted: payload, fresh state
 					be_wsec      <= phys_rd_sector;
 					be_wtrk      <= phys_rd_track;
 					be_deleted_s <= phys_wr_deleted;
@@ -884,9 +772,8 @@ module tb_fdc1772_physical;
 					be_wops = be_wops + 1;
 				end
 				if (stray_req) begin
-					// residue regression: one spurious byte enters the FIFO
-					// after the op started (drain closed), BEFORE the real
-					// reply bytes -- models residue slipping into an operation
+					// residue: a stray byte enters the FIFO after the op started
+					// (drain closed), before the real reply bytes
 					fifo_wr_en   <= 1'b1;
 					fifo_wr_data <= 8'hEE;
 					stray_req    <= 1'b0;
@@ -897,9 +784,8 @@ module tb_fdc1772_physical;
 		4'd6: begin // optional start delay (models seek/rotational latency)
 			if (be_dly != 0) be_dly <= be_dly - 16'd1;
 			else if (err_req) begin
-				// forced ERROR completion with crc=1 AND rnf=1 and no bytes:
-				// exactly what a pre-round-10 controller emitted; the DUT
-				// status must show CRC only (RNF suppressed)
+				// forced error done with crc = 1 and rnf = 1 and no bytes: the
+				// status has to show CRC alone
 				err_req <= 1'b0;
 				be_done(be_seq, 1'b1, 1'b1);
 				be_state <= 4'd0;
@@ -910,7 +796,7 @@ module tb_fdc1772_physical;
 				be_racrc <= 16'hB230;    // CRC state after A1 A1 A1 FE
 				be_state <= 4'd4;
 			end else if (be_op == WROP_WRITE_SECTOR || be_op == WROP_WRITE_TRACK) begin
-				// #244: write engine
+				// write engine
 				be_wop <= 1'b1;
 				if (wr_force_wp) begin
 					wr_force_wp <= 1'b0;
@@ -975,7 +861,7 @@ module tb_fdc1772_physical;
 				be_state        <= 4'd0;
 			end
 		end
-		// ---------------- #244 write engine states ----------------
+		// ---------------- write engine states ----------------
 		4'd9: if (!be_can_edge) begin // W_SEARCH: modelled ID search
 			if (be_wtick > 1) be_wtick <= be_wtick - 1;
 			else if (be_wsec > wr_rnf_above || be_wsec == 8'd0) begin
@@ -1045,11 +931,9 @@ module tb_fdc1772_physical;
 			end
 		end
 		4'd14: if (!be_can_edge) begin // W_TAIL: feed off, guard, writer idle, drain, done
-			// Every write termination ends here, in this order: feed is already
-			// low (set by the transition), >= 16 clk_be pass so that no push
-			// launched under the old feed can still be in flight, the writer is
-			// idle, the FIFO is drained to empty, then the done (with the result
-			// latched by the transition).
+			// every end of a write comes here: feed is low already, then at least
+			// 16 clk_be (no push of the old feed in flight), writer idle, FIFO
+			// drained, then the done with the latched result
 			phys_wr_feed <= 1'b0;
 			if (be_wguard != 0) be_wguard <= be_wguard - 8'd1;
 			if (!wf_rd_empty) begin
@@ -1115,11 +999,9 @@ module tb_fdc1772_physical;
 		default: be_state <= 4'd0;
 		endcase
 
-		// #244: write-engine housekeeping. A cancel (Force Interrupt) closes the
-		// session and the feed at once and is counted; the idle and cancelled
-		// states drain any residue of the write FIFO (the controller's
-		// "FIFO empty at every op boundary" rule); the writer busy level is the
-		// session plus its tail.
+		// write engine: a cancel closes session and feed at once and is counted;
+		// idle and cancelled states drain the write FIFO (it is empty at every op
+		// boundary, as in the controller); busy is the session plus its tail
 		if (be_can_edge && be_wop) be_wcancel_edges = be_wcancel_edges + 1;
 		if (be_state == 4'd7 && be_wop) begin be_session <= 1'b0; phys_wr_feed <= 1'b0; end
 		if (be_state == 4'd0) be_wop <= 1'b0;
@@ -1189,10 +1071,10 @@ module tb_fdc1772_physical;
 	endtask
 
 	// -----------------------------------------------------------------------
-	// ROM-faithful transfer loop ($CD17 idiom): poll BUSY FIRST, DRQ second,
-	// take a byte only while busy=1 && drq=1, exit the moment busy reads 0.
-	// Collects into rxbuf/rxcnt (caller resets rxcnt); records the time of the
-	// last data read and of the first busy=0 status sample (busy-tail measure).
+	// read loop of the ROM ($CD17): poll BUSY first, DRQ second, take a byte
+	// while both are 1, leave when BUSY reads 0. Collects into rxbuf/rxcnt (the
+	// caller resets rxcnt) and records the time of the last data read and of
+	// the first BUSY = 0 (for the busy tail).
 	// -----------------------------------------------------------------------
 	reg [7:0] rxbuf [0:1023];
 	integer   rxcnt;
@@ -1256,15 +1138,10 @@ module tb_fdc1772_physical;
 	endtask
 
 	// -----------------------------------------------------------------------
-	// (11) ROM-faithful "wait busy SET" poll ($CBFA idiom): after writing a
-	// Type-I command, spin reading the STATUS register (busy = bit 0) at a
-	// ~3.5 us cadence, looping while busy reads CLEAR -- exactly what the 1581
-	// DOS command writer does at $CBFA (BIT $6000 / BEQ). Records the poll count
-	// to first busy=SET (polls11) and the time it was first seen (t_set11) into
-	// module globals. The REAL ROM loop is UNBOUNDED (a never-set busy hangs the
-	// drive forever -- the round-11 bug); this bench bounds it at maxpoll so the
-	// failure surfaces as a loud "busy never observed" instead of a wall-clock
-	// hang. cpu_read is ~1.08 us, padded with #2400 -> ~3.5 us per poll.
+	// (11) the wait for BUSY of the ROM at $CBFA (BIT $6000 / BEQ): read the
+	// status every 3.5 us while BUSY is 0. Records the number of polls (polls11)
+	// and the time when BUSY was seen (t_set11). The loop of the ROM has no
+	// bound and hangs; here maxpoll ends it with an error.
 	integer polls11;
 	time    t_set11, t_clear11;
 	task rom_wait_busy_set(input integer maxpoll, input [255:0] what);
@@ -1292,11 +1169,10 @@ module tb_fdc1772_physical;
 	endtask
 
 	// -----------------------------------------------------------------------
-	// #244: cycle-modelled drive CPU for the write groups. One 6502 cycle is
-	// one T65 bus cycle of CYC clkcpu. Every task starts and ends 1 ns after a
-	// clkcpu edge. bus_rd/bus_wr are exactly one cycle with the select up for
-	// all CYC clkcpu; bus_wr drives R/W low only in the last clkcpu (ph2_f),
-	// which is where the T65 write strobe of c1581_drv lands.
+	// drive CPU of the write groups, cycle by cycle: one 6502 cycle is one T65
+	// bus cycle of CYC clkcpu, and each task starts and ends 1 ns after a clkcpu
+	// edge. bus_rd and bus_wr keep the select up for all CYC clkcpu; bus_wr pulls
+	// R/W low only in the last one (ph2_f), as the T65 of c1581_drv does.
 	// -----------------------------------------------------------------------
 	task cyc(input integer n);
 		integer k;
@@ -1490,13 +1366,11 @@ module tb_fdc1772_physical;
 	always @(negedge fdc_busy) t_wd_busy_fall = $time;
 
 	// -----------------------------------------------------------------------
-	// (25) step rate. Every step request of the WD (a toggle of
-	// phys_step_req_tgl) with its time and direction, and every read-op
-	// request with its time and op code. Bench time: one clk8m tick = 120 ns,
-	// so the rate codes 00 / 01 / 10 / 11 are 48000 / 96000 / 16000 / 24000
-	// ticks = 5.76 / 11.52 / 1.92 / 2.88 ms; the mock acknowledges a step
-	// 3.028 ms after the request (4.028 ms after a reversal), which is the
-	// pace for the codes 10 and 11.
+	// (25) step rate: every step request (time, direction) and every request of
+	// an operation (time, op code). One clk8m tick of the bench is 120 ns, so the
+	// codes 00, 01, 10, 11 are 48000, 96000, 16000, 24000 ticks = 5.76, 11.52,
+	// 1.92, 2.88 ms; the acknowledge of the mock (3.028 ms, 4.028 ms after a
+	// change of direction) sets the pace for 10 and 11.
 	// -----------------------------------------------------------------------
 	localparam integer TICK_NS = 120;
 	localparam integer R6_NS  = 48000 * TICK_NS;
@@ -1602,15 +1476,13 @@ module tb_fdc1772_physical;
 	reg  [15:0] swcrc;
 	integer     i, k, exp_fin, base_stale, base_busycmd, base_drain;
 	integer     base_lost, base_req;
-	integer     k2, u, z, bad, ntok, exp_wfin, base_drop;   // #244 write groups
+	integer     k2, u, z, bad, ntok, exp_wfin, base_drop;   // write groups
 	reg  [1:0]  seq_before;
 	time        t_start;
 
 	initial begin
-		// global watchdog (the paced RS ops alone are ~15.5 ms each; tests
-		// 2a, 3 and 10 each stream a full 512-byte sector at pace)
-		// (#244: the write groups add ~300 ms of disk time)
-		// (#257: group (25) adds about 300 ms, +long another 1.5 s)
+		// global watchdog: a Read Sector takes 15.5 ms, the write groups about
+		// 300 ms, group (25) about 300 ms, +long 1.5 s more
 		if ($test$plusargs("long")) #3_000_000_000;
 		else                        #1_200_000_000;
 		$display("FAIL: global timeout");
@@ -1628,10 +1500,8 @@ module tb_fdc1772_physical;
 
 		// reset
 		floppy_reset = 1'b0;
-		// Emulate FPGA power-up-to-0 for the image-path timers that the WD model's
-		// reset clause does not clear (they are 0 at config time on hardware, but
-		// iverilog starts regs at X, which would wedge the !delaying / !step_busy
-		// execution gate). Pure sim init -- no effect on the RTL.
+		// the timers of the image path are 0 after the configuration of the FPGA,
+		// but X in iverilog, which would block the execute gate of the WD1772
 		dut.delay_cnt = 0;
 		dut.step_rate_cnt = 0;
 		dut.step_pulse_cnt = 0;
@@ -1649,9 +1519,8 @@ module tb_fdc1772_physical;
 		if ($test$plusargs("only25") || $test$plusargs("only26")) disable g_1_24;
 
 		// ------------- (1) REGISTER-INIT READBACK (ROM $C343 pattern) -------------
-		// The DOS power-up self test writes $FF..$01 to the WD track/sector/data
-		// registers and verifies EVERY readback; one mismatch aborts controller
-		// init with error $0D (track register stuck at $FF -- seen on hardware).
+		// the self test of the DOS writes $FF..$01 to track, sector and data
+		// register and checks every readback; a mismatch is error $0D
 		$display("--- (1) REGISTER INIT READBACK ($C343 pattern) ---");
 		for (i = 255; i >= 1; i = i - 1) begin
 			cpu_write(REG_TRACK,  i[7:0]);
@@ -1775,11 +1644,10 @@ module tb_fdc1772_physical;
 		expect_eq(swcrc, 16'h0000, "post-poison RA software CRC residue");
 
 		// ------------- (4b) RESIDUE INSIDE AN OP -> bounded, next op clean -------------
-		// One spurious byte enters the FIFO just after a Read Address starts
-		// (drain closed). Delivery v2 presents ALL FIFO bytes at pace -- the
-		// reply is shifted (the real ROM rejects it via its software CRC and
-		// retries) -- and the op MUST terminate one byte-time after the last
-		// presentation. Nothing is left over, so the follow-up is byte-exact.
+		// a stray byte enters the FIFO right after a Read Address started (no
+		// drain then). All bytes are presented, so the reply is shifted (the ROM
+		// rejects it by its CRC check and retries); the op ends one byte time
+		// after the last byte, and the next op is clean.
 		$display("--- (4b) STRAY BYTE INSIDE AN OP ---");
 		stray_req = 1'b1;
 		cpu_write(REG_CMDSTATUS, 8'hC0);
@@ -1902,9 +1770,8 @@ module tb_fdc1772_physical;
 		be_cancel_delay = 16'd0;
 
 		// ------------- (7b) FORCED crc+rnf COMPLETION -> RNF suppressed -------------
-		// A pre-round-10 controller emitted crc=1 AND rnf=1 (RES_DATA_CRC_ERROR
-		// family); the fdc-side belt must report CRC only, because the genuine
-		// DOS maps CRC+RNF to job SUCCESS via the $CD5A table hole.
+		// a done with crc = 1 and rnf = 1 (the controller never sends it): the
+		// status shows CRC alone, the DOS would take both as success ($CD5A)
 		$display("--- (7b) FORCED CRC+RNF COMPLETION (suppression belt) ---");
 		err_req = 1'b1;
 		cpu_write(REG_CMDSTATUS, 8'hC0);
@@ -1919,10 +1786,8 @@ module tb_fdc1772_physical;
 		expect_eq(status[4], 1'b0, "err completion: RNF SUPPRESSED by CRC");
 
 		// ------------- (12) CRC-BAD CAPTURE IS NEVER EXPOSED TO THE ROM -------------
-		// The backend fills the production-sized 512-byte FIFO, then reports a
-		// data CRC error. Those bytes are not a committed sector. The WD must
-		// discard them without asserting DRQ; otherwise splice garbage reaches
-		// the genuine ROM before the CRC result exists.
+		// the backend fills the FIFO with 512 bytes and reports a data CRC error:
+		// the WD1772 discards them without a DRQ
 		$display("--- (12) CRC-BAD 512-BYTE CAPTURE QUARANTINE ---");
 		base_drain = cnt_drain;
 		base_lost  = cnt_lost;
@@ -1958,15 +1823,11 @@ module tb_fdc1772_physical;
 		expect_eq(swcrc, 16'h0000, "post-CRC RA software CRC residue");
 
 		// ------------- (9) PRESENTATION DUE DURING AN OPEN DATA-REGISTER READ -------------
-		// Round 10 F3: byte A is presented and left unconsumed until the next
-		// presentation is about to become due. The CPU
-		// then opens a 16-clkcpu read access on the data register (consuming A).
-		// Byte B is already quarantined and its presentation becomes due INSIDE
-		// the open access. It must be DEFERRED until the access closes: the CPU
-		// latches A uncorrupted at its closing tick, B presents right after the
-		// access (fresh DRQ, no duplicate of A), and because the deferred
-		// presentation samples a stable (already cleared) drq, no false LOST
-		// DATA is flagged.
+		// byte A is presented and left alone until the next presentation is
+		// nearly due. Then the CPU reads the data register (16 clkcpu), and the
+		// presentation of byte B becomes due inside that access. B has to wait
+		// until the access is over: the CPU gets A intact, B comes right after
+		// with a new DRQ, no duplicate of A, no false LOST DATA.
 		$display("--- (9) PACED PRESENTATION vs OPEN CPU DATA-REGISTER READ ---");
 		base_lost  = cnt_lost;
 		manual_req = 1'b1;
@@ -2010,10 +1871,9 @@ module tb_fdc1772_physical;
 		expect_eq(phys_dbg_pres_cnt, 11'd2, "(9) exactly 2 bytes presented");
 
 		// ------------- (13) ONE-CYCLE SELECT / REGISTERED DRQ-CLEAR COLLISION -------------
-		// A short select can disappear before cpu_rw_data (the registered WD data
-		// read strobe) clears DRQ. Arrange byte D to become due on that clear tick.
-		// Guarding only the combinational open-select level pops D, clears its new
-		// DRQ in the same edge, and falsely samples C's old DRQ as LOST.
+		// a short select can end before cpu_rw_data (registered) clears DRQ. Byte
+		// D becomes due on that tick; a guard on the select alone would pop D,
+		// clear its new DRQ and report the old DRQ of C as LOST DATA.
 		$display("--- (13) SHORT DATA-SELECT vs REGISTERED DRQ CLEAR ---");
 		base_lost  = cnt_lost;
 		manual_req = 1'b1;
@@ -2050,14 +1910,11 @@ module tb_fdc1772_physical;
 		expect_eq(phys_dbg_pres_cnt, 11'd2, "(13) exactly 2 bytes presented");
 
 		// ------------- (10) FORCE INTERRUPT vs DEFERRED MULTI-SECTOR REISSUE -------------
-		// Round 10 F1: a multi-sector read (m=1) is issued and NOT consumed; the
-		// op paces through all 512 presentations. Its finalize tick T sets
-		// phys_reissue, and the deferred reissue would execute at tick T+1. The
-		// Force Interrupt below is timed so its write edge lands exactly on T:
-		// the finalize still reads cmd=$90 (old value) and arms the reissue,
-		// while cmd_rx first reads 1 at tick T+1 -- together with the armed
-		// phys_reissue. Without the !cmd_rx gate this launches a phantom op
-		// (req toggle + seq bump) on the same edge as the cancel toggle.
+		// a multiple-sector read (m = 1) whose bytes nobody fetches. Its finalize
+		// at tick T sets phys_reissue for tick T+1. The Force Interrupt is timed
+		// so that its write lands on T: the finalize still sees cmd = $90 and arms
+		// the reissue, and cmd_rx is 1 at T+1 together with phys_reissue. Without
+		// the !cmd_rx gate a phantom request would go out with the cancel.
 		$display("--- (10) FI COLLIDES WITH THE DEFERRED MULTI-SECTOR REISSUE TICK ---");
 		base_stale = cnt_stale;
 		base_req   = be_req_edges;
@@ -2096,20 +1953,13 @@ module tb_fdc1772_physical;
 		for (i = 0; i < 6 && i < rxcnt; i = i + 1) swcrc = crc16(swcrc, rxbuf[i]);
 		expect_eq(swcrc, 16'h0000, "(10) post-collision RA software CRC residue");
 
-		// ------------- (11) ZERO-STEP TYPE-I BUSY VISIBILITY (round 11 fix A) -------------
-		// A zero-step SEEK / RESTORE (the target track is ALREADY current) needs
-		// no step pulses and, before round 11, dropped busy after ~380 ns -- far
-		// too short for the 1581 DOS command writer's wait-busy-SET poll at $CBFA
-		// (BIT $6000 / BEQ, one read every ~3.5 us). That sub-microsecond busy
-		// pulse was INVISIBLE to the ROM, so the DOS error-recovery job's
-		// re-positioning zero-step seek at $CB0F hung forever (motor frozen on,
-		// LED frozen off, observed on hardware 2026-07-14). The real WD1772 keeps
-		// busy on the order of a millisecond even for zero steps; fix A restores
-		// that (PHYS_T1_MIN_TICKS ~= 1.5 ms). This test drives the exact ROM
-		// idiom and asserts: (a) busy is SEEN within the first 3 polls, (b) it
-		// stays set for 1..3 ms (measured), (c) the command completes with INTRQ
-		// (no hang), and (d) a following Read Address is byte-exact (engine sane).
-		$display("--- (11) ZERO-STEP TYPE-I BUSY VISIBILITY (round 11 fix A) ---");
+		// ------------- (11) TYPE I WITHOUT A STEP: BUSY VISIBLE -------------
+		// a Seek or Restore without a step must keep BUSY long enough for the
+		// poll of the ROM at $CBFA (one read every 3.5 us); the error recovery of
+		// the DOS (a Seek to the current track at $CB0F) hangs otherwise. Checks:
+		// BUSY seen within 3 polls, up for 1 to 3 ms, INTRQ at the end, and the
+		// next Read Address is clean.
+		$display("--- (11) ZERO-STEP TYPE-I BUSY VISIBILITY ---");
 
 		// ---- 11a: zero-step SEEK -- data register == track register, no step ----
 		cpu_write(REG_TRACK, 8'h03);          // current track = N
@@ -2144,10 +1994,8 @@ module tb_fdc1772_physical;
 		expect_eq(swcrc, 16'h0000, "(11a) post-SEEK RA CRC residue (engine healthy)");
 
 		// ---- 11b: zero-step RESTORE at track0 -- mock exposes track0 via head ----
-		// A first RESTORE steps the head from 3 to 0 (multi-step, not measured).
-		// The SECOND RESTORE is zero-step because phys_track0_c is already
-		// asserted, so it is held busy SOLELY by the round-11 minimum Type-I
-		// timer -- the pure test of fix A on the RESTORE path.
+		// a first Restore steps from 3 to 0 (not measured); the second one has
+		// track 0 at once, so only the minimum BUSY time holds it
 		$display("--- (11b) zero-step RESTORE at track0 ---");
 		cpu_write(REG_CMDSTATUS, 8'h08);      // RESTORE h=1: steps head 3 -> 0
 		wait_busy(1'b1, "(11b) priming RESTORE accepted");
@@ -2181,7 +2029,7 @@ module tb_fdc1772_physical;
 		expect_eq(swcrc, 16'h0000, "(11b) post-RESTORE RA CRC residue (engine healthy)");
 
 		// =====================================================================
-		// #244 PHYSICAL WRITE GROUPS (14)-(22), monitors (24) -- see the header
+		// PHYSICAL WRITE GROUPS (14)-(22), monitors (24), see the header
 		// =====================================================================
 		@(posedge clkcpu); #1;
 		exp_wfin = cnt_wr_fin;
@@ -2676,12 +2524,10 @@ module tb_fdc1772_physical;
 		if ($test$plusargs("only25") && !$test$plusargs("only26")) disable g_26;
 
 		// ------------- (26) VERIFY OPTION: AFTER THE RATE TIME -------------
-		// With the head settle of the mock at 1 ms the settle no longer hides
-		// the rate time: the verify of a command with V = 1 waits for the rate
-		// time of its last step. As fdc1772.v states at phys_rate_cnt: a Seek or
-		// Restore requests it R ticks after the step request, a Step, Step In
-		// or Step Out after R-1 ticks; where the acknowledge is longer than the
-		// rate time, right after the acknowledge.
+		// with the head settle of the mock at 1 ms the rate time is the bound:
+		// the verify of a command with V = 1 comes R ticks after the last step
+		// request (a Step, Step In or Step Out after R-1 ticks, see the load of
+		// phys_rate_cnt in fdc1772.v), or right after a longer acknowledge
 		$display("--- (26) VERIFY OPTION: after the rate time (head settle of the mock at 1 ms) ---");
 		k = be_step_lost;
 		BE_SETTLE = 50000;

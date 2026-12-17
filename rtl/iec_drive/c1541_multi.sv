@@ -5,7 +5,7 @@
 //
 // Input clock/ce 16MHz
 //
-// MEGA65 port by sy2002 in 2022 and 2023:
+// MEGA65 port by sy2002 in 2022 - 2026:
 //
 // Real support, incl. CDC for two different clocks: "clk" (aka "main") is the
 // core and "clk_sys" is used to write to the RAMs/ROMs and for the SD card
@@ -125,7 +125,7 @@ end
 reg [1:0] rom_sz;
 always @(negedge clk_sys) rom_sz <= {rom_32k_i,rom_32k_i|rom_16k_i}; // support for 8K/16K/32K ROM, negedge because of QNICE
 
-//rom_32k_i, rom16k_i, empty8k amd rom_sz are in the QNICE clock domain ("clk_sys"); we need to convert them into the main (core clk aka "clk") domain
+//rom_32k_i, rom16k_i, empty8k and rom_sz are in the QNICE clock domain ("clk_sys"); we need to convert them into the main (core clk aka "clk") domain
 wire rom32k_main, rom16k_main, empty8k_main;
 wire [1:0] rom_sz_main;
 xpm_cdc_array_single #(
@@ -160,7 +160,7 @@ generate
       iecdrv_mem_rom #(
          .DATAWIDTH(8),
          .ADDRWIDTH(14),
-         .INITFILE("../../C64_MiSTerMEGA65/rtl/iec_drive/c1541_rom.mif.hex"), // MEGA65: stock-DOS fallback so a missing jd-c1541.bin degrades to a working standard 1541 instead of a dead all-00 drive (mirror of the 1581 custom slot in c1581_multi.sv)
+         .INITFILE("../../C64_MiSTerMEGA65/rtl/iec_drive/c1541_rom.mif.hex"), // MEGA65: standard DOS until the Shell loads jd-c1541.bin, so the drive also works without it
          .FALLING_A(1'b1)
       ) rom (
          .clock_a(clk_sys),

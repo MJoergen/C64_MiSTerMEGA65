@@ -21,9 +21,8 @@ module iecdrv_sync #(parameter WIDTH = 1)
 	output reg [WIDTH-1:0] out
 );
 
-// MEGA65 (#90): ASYNC_REG keeps the synchronizer flops adjacent (metastability
-// settling margin) and marks them for Vivado's CDC methodology (TIMING-10).
-// Attribute only -- zero functional change.
+// MEGA65: ASYNC_REG places the two flip-flops close together and tells Vivado that they are
+// a synchronizer (MJoergen/C64MEGA65#90)
 (* ASYNC_REG = "TRUE" *) reg [WIDTH-1:0] s1,s2;
 always @(posedge clk) begin
 	s1 <= in;

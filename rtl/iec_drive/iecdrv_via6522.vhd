@@ -112,6 +112,8 @@ architecture Gideon of iecdrv_via6522 is
     alias  cb2_flag      : std_logic is irq_flags(3);
     alias  cb1_flag      : std_logic is irq_flags(4);
     alias  timer_b_flag  : std_logic is irq_flags(5);
+    -- MEGA65, sy2002 in March 2022: Workaround for a Vivado bug (seen from 2019.2 to 2021.2). With the alias,
+    -- a write to register 5 did not clear timer_a_flag. So timer_a_flag is a signal of its own.
 --    alias  timer_a_flag  : std_logic is irq_flags(6);
     signal timer_a_flag  : std_logic;
 

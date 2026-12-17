@@ -1,39 +1,29 @@
 #!/usr/bin/env python3
-"""Mutants of the step rate of fdc1772.v in physical mode (MJoergen/C64MEGA65
-issue #257, part E) that the benches of this directory have to reject.
+"""Mutants of the step rate of fdc1772.v in physical mode (MJoergen/C64MEGA65#257): the benches
+of this folder have to reject every one of them.
 
-Each mutant is a textual patch of fdc1772.v (every pattern must occur exactly
-once). A mutant of the physical path runs tb_fdc1772_physical.sv with
-+only25 +only26 +stopfail (the groups of the step rate and of the verify
-option) and is rejected when that run fails. A mutant of the image path runs
-tb_fdc1772_image_golden.sv with -DFDC_WR_PORTS and is rejected when its
-transcript differs from tb_fdc1772_image_golden.txt. First the unmodified
-fdc1772.v runs both (both must pass). One line per run, then RESULT: PASS
-when the unmodified file passes and every mutant is rejected.
+Each mutant is a textual patch of fdc1772.v (every pattern must occur exactly once). A mutant of
+the physical path runs tb_fdc1772_physical.sv with +only25 +only26 +stopfail and is killed when
+that run fails. A mutant of the image path runs tb_fdc1772_image_golden.sv with -DFDC_WR_PORTS and
+is killed when its transcript differs from tb_fdc1772_image_golden.txt. Without names, the
+unmodified fdc1772.v runs both benches first (both must pass). One line per run, then
+RESULT: PASS when the unmodified file passes and every mutant is killed.
 
 Usage: python3 -I mutants_fdc1772.py <absolute scratch dir> [name ...]
        JOBS=n runs n simulations at the same time (default 1).
-       --equivalent runs the equivalent mutants below instead (each has to
-       survive; they take as long as the unmodified runs).
-Icarus Verilog (iverilog, vvp) with -g2012. Wall time: 47 minutes with
-JOBS=2, on a shared machine; the runs add up to 91 minutes (the unmodified
-groups 25 and 26 take 8 minutes, a golden trace 9 to 11, a mutant of the
-physical path 0.5 to 9).
+       --equivalent runs the equivalent mutants below instead (each has to survive).
+Needs Icarus Verilog (iverilog, vvp). All mutants take about 47 minutes with JOBS=2 (the unmodified
+groups 25 and 26 take 8 minutes, a golden trace 9 to 11, a mutant of the physical path 0.5 to 9).
 
-Equivalent mutants (they change nothing that can be observed; not run by
-default):
-  eq_reset_only_FI   the reset of seek_state only in the Force Interrupt
-                     branch instead of at every accepted command. Every other
-                     command is accepted only while BUSY is low, and then
-                     seek_state is 0 unless a Force Interrupt left it
-                     elsewhere; a Force Interrupt written while BUSY is
-                     executed on two clk8m ticks, so the second one resets
-                     seek_state also after an acknowledge in the first.
-  eq_FI_keeps_count  a Force Interrupt does not clear phys_rate_cnt: the next
-                     Type I command clears it when it is accepted, and the
-                     count gates nothing else.
-  eq_no_reset_clear  floppy_reset does not clear phys_rate_cnt: BUSY is low
-                     after the reset, and the next command clears the count.
+Equivalent mutants (nothing observable changes; not run by default):
+  eq_reset_only_FI   seek_state is reset only by a Force Interrupt, not by every accepted command:
+                     other commands are taken only while BUSY is low, and then seek_state is 0
+                     unless a Force Interrupt left it elsewhere; a Force Interrupt while BUSY runs
+                     on two clk8m ticks, and the second one resets seek_state.
+  eq_FI_keeps_count  a Force Interrupt does not clear phys_rate_cnt: the next Type I command
+                     clears it, and the count gates nothing else.
+  eq_no_reset_clear  floppy_reset does not clear phys_rate_cnt: BUSY is low after the reset, and
+                     the next command clears the count.
 """
 import os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor

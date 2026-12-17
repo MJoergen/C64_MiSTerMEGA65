@@ -1,13 +1,13 @@
 ----------------------------------------------------------------------------------
--- MiSTer2MEGA65 Framework  
+-- Commodore 64 for MEGA65
 --
--- Main clock, pixel clock and QNICE-clock generator using the Xilinx specific MMCME2_ADV:
+-- Stand-in for MiSTer's Intel PLL (Xilinx MMCME2_ADV), so that the MiSTer top c64.sv
+-- elaborates in Vivado. It is not part of the MEGA65 build: CORE/vhdl/clk.vhd makes
+-- the clocks of the core. From 50 MHz it makes 47.292 MHz (outclk_0, clk48 in c64.sv),
+-- 63.056 MHz (outclk_1, clk64) and 31.528 MHz (outclk_2, clk_sys).
+-- The outputs locked and reconfig_from_pll are not driven.
 --
---   @TODO YOURCORE expects 40 MHz
---   QNICE expects 50 MHz
---   HDMI 720p 60 Hz expects 74.25 MHz (VGA) and 371.25 MHz (HDMI)
---
--- MiSTer2MEGA65 done by sy2002 and MJoergen in 2021 and licensed under GPL v3
+-- done by MJoergen and sy2002 in 2021 - 2026 and licensed under GPL v3
 ----------------------------------------------------------------------------------
 
 library ieee;

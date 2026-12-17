@@ -1,10 +1,13 @@
 -- ****
 -- T65(b) core. In an effort to merge and maintain bug fixes ....
 --
+-- Ver 315-3-c64mega65 MJoergen and sy2002 May and June 2026
+--   NMI_ack is a pulse early enough for freezer cartridges (https://github.com/MJoergen/C64MEGA65/issues/217)
+--
 -- Ver 315-2-c64mega65 sy2002 November 2022
 --   Merged upstream fixes by gyurco from https://github.com/mist-devel/T65 at commit 7027ad1
 --
--- Ver 315-1-c64mega65 sy2002 March 2021
+-- Ver 315-1-c64mega65 sy2002 March 2022
 --   Handled Vivado bug (?). Scroll down to "March, 2 2022" to learn more
 --
 -- Ver 315 SzGy April 2020
@@ -271,11 +274,9 @@ architecture rtl of T65 is
   signal NMI_entered    : std_logic;
 
 begin
-  -- NMI_ack pulses one cycle during stack push so that an external cartridge that
-  -- watches it (e.g. a SIMCRT freezer state machine) can switch into ULTIMAX mode
-  -- in time for the $FFFA vector fetch at MCycle="101". Kept decoupled from the
-  -- internal NMI_entered signal so that the BAL elsif below can preserve the NMOS
-  -- 6502 "BRK / NMI hijack" quirk by keeping NMI_entered's assertion at MCycle="100".
+  -- MEGA65: NMI_ack pulses for one cycle at MCycle="001" of the NMI sequence. This is early enough
+  -- for a simulated freezer cartridge to switch to Ultimax mode before the CPU fetches the vector
+  -- at $FFFA (MCycle="101"). It does not use NMI_entered, see the "BRK / NMI hijack" below.
   NMI_ack <= '1' when (NMIAct = '1' and MCycle = "001") else '0';
 
   -- gate Rdy with read/write to make an "OK, it's really OK to stop the processor 
@@ -613,11 +614,9 @@ begin
             BAH <= (others => '1');
             if RstCycle = '1' then
               BAL(2 downto 0) <= "100";
-            -- NMOS 6502 "BRK / NMI hijack": if an /NMI is pending (NMIAct='1') by the
-            -- vector-fetch cycle of a real BRK opcode, the vector fetched is $FFFA
-            -- (NMI), not $FFFE (BRK). Keeping the MCycle="100" condition here is what
-            -- makes BAL force $FA at MCycle="100" so the cycle-5 fetch lands on $FFFA.
-            -- See NMI_ack above for the early cart-visible ack used by SIMCRT freezers.
+            -- NMOS 6502 "BRK / NMI hijack": a BRK that meets a pending NMI fetches the vector
+            -- at $FFFA instead of $FFFE. Keep MCycle="100" here as upstream has it: the IDE64 may depend
+            -- on this quirk, and the freezers get their early signal from NMI_ack above.
             elsif NMICycle = '1' or (NMIAct = '1' and MCycle="100") or NMI_entered='1' then
               BAL(2 downto 0) <= "010";
               if MCycle="100" then

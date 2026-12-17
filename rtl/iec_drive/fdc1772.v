@@ -23,12 +23,20 @@
 //
 // Discovery by sy2002 in March 2022:
 // Vivado needs interpret this as SystemVerilog even though it is "just" a ".v" file
+//
+// MEGA65 changes by sy2002 and MJoergen in 2021 - 2026, licensed under GPL v3. Most of them are
+// marked with "MEGA65":
+// * The SD card side (label3, port A of the sector FIFO) runs on clk_sys, the clock of vdrives.vhd.
+// * Physical mode (phys_mode): the 1581 works with the internal floppy drive of the MEGA65 instead
+//   of a disk image. Below the registers of the WD1772, physical_1581_controller.vhd of C64MEGA65
+//   moves the head and reads and writes the sectors. With phys_mode = 0 this is the WD1772 of MiSTer.
+// * Image mode: Write Sector, DRQ, LOST DATA and the start of a read follow the real chip
+//   (MJoergen/C64MEGA65#248).
+// Details: C64MEGA65 repo, doc/developers/the-1581-book.md, section "The interface between the WD1772
+// model and the controller"
 
-// MEGA65 (iverilog/#90): the parameters were originally declared in the module
-// body (after the port list), but the port list uses `W` (= FD_NUM-1). Vivado's
-// SystemVerilog front-end tolerates the forward reference; iverilog -g2012 does
-// not. Moving the parameters (and the derived `W`) into an ANSI #(...) header is
-// a pure declaration-order fix -- no logic change; defaults are byte-identical.
+// MEGA65: the parameters moved into the header, because the port list uses W and iverilog does not
+// accept the forward reference. No change of logic.
 module fdc1772 #(
 	parameter CLK_EN           = 16'd8000, // in kHz
 	parameter FD_NUM           = 1,    // number of supported floppies (changed by sy2002; should be a generic?)
@@ -37,10 +45,10 @@ module fdc1772 #(
 	parameter SECTOR_BASE      = 1'b0, // number of first sector on track (archie 0, dos 1)
 	parameter EXT_MOTOR        = 1'b0, // != 0 if motor is controlled externally by floppy_motor
 	parameter INVERT_HEAD_RA   = 1'b0, // != 0 - invert head in READ_ADDRESS reply
-	parameter W                = FD_NUM - 1  // MSB of the per-drive vectors (was a body localparam)
+	parameter W                = FD_NUM - 1  // MSB of the per-drive vectors
 ) (
 	input            clkcpu, // system cpu clock.
-	input            clk_sys, // MEGA65: QNICE clock for the SD/vdrives interface (CDC, sy2002/D81)
+	input            clk_sys, // MEGA65: QNICE clock, for the SD card interface (vdrives.vhd)
 	input            clk8m_en,
 
 	// external set signals
@@ -50,7 +58,7 @@ module fdc1772 #(
 	output           floppy_step,
 	input            floppy_motor,
 	output           floppy_ready,
-	output           fdc_busy,     // MEGA65 (D81 drive LED): expose WD1772 command-busy for the 1581 activity LED
+	output           fdc_busy,     // MEGA65: BUSY of the WD1772, for the drive LED
 
 	// interrupts
 	output reg       irq,
@@ -77,35 +85,34 @@ module fdc1772 #(
 	input            sd_dout_strobe,
 
 	// ---------------------------------------------------------------------
-	// MEGA65 physical internal 1581 (issue #90): flat toggle/level ABI to the
-	// VHDL physical_1581_controller (50 MHz) and its external read FIFO.
-	// Everything below is gated on phys_mode; with phys_mode=0 the block is
-	// inert and the image (floppy.v / sd_*) path above is byte-identical.
+	// MEGA65: physical mode, the internal floppy drive as a 1581
+	// (MJoergen/C64MEGA65#90). The other side is physical_1581_controller.vhd
+	// on the 50 MHz clock of QNICE. Events cross as toggles, the parameters of
+	// a request are stable before its toggle. With phys_mode = 0 none of this
+	// has an effect.
 	// ---------------------------------------------------------------------
-	input            phys_mode,         // 1 = drive 8 backed by the real internal 1581
+	input            phys_mode,         // 1 = this drive works with the internal floppy drive
 
-	// controller INPUTS driven BY fdc1772 (raw toggles/levels; controller syncs them)
-	output           phys_active,       // capable + running enable for the controller
-	output           phys_cia_motor_on, // motor-on request (PA2 sense)
-	output           phys_cia_side,     // side select (PA0 sense)
-	output reg       phys_step_req_tgl, // Type-I one-step request (toggle)
+	// to the controller (it synchronizes them)
+	output           phys_active,       // enable of the controller: phys_mode and not in reset
+	output           phys_cia_motor_on, // motor request (CIA PA2)
+	output           phys_cia_side,     // side select (CIA PA0)
+	output reg       phys_step_req_tgl, // one step (toggle)
 	output reg       phys_step_outward, // 1 = step toward track 0
-	output reg       phys_rd_req_tgl,   // read-op request (toggle)
-	output reg [2:0] phys_rd_op,        // RDOP_READ_SECTOR/READ_ADDRESS/VERIFY
-	output reg [7:0] phys_rd_track,     // WD track register at request time
+	output reg       phys_rd_req_tgl,   // request of an operation (toggle)
+	output reg [2:0] phys_rd_op,        // RDOP_* (Read Sector, Read Address, verify) or WROP_* (writes)
+	output reg [7:0] phys_rd_track,     // track register at request time
 	output reg       phys_rd_side,      // current head/side
-	output reg [7:0] phys_rd_sector,    // WD sector register at request time
-	output reg       phys_rd_cancel_tgl,// force-interrupt / cancel (toggle)
-	output reg [1:0] phys_rd_seq,       // op sequence tag: bumped for EVERY issued read op
-	                                    // (incl. reissues); quasi-static before rd_req_tgl
-	output           phys_byte_ovf,     // FIFO-overrun back to controller (see note; tied 0)
+	output reg [7:0] phys_rd_sector,    // sector register at request time
+	output reg       phys_rd_cancel_tgl,// Force Interrupt (toggle)
+	output reg [1:0] phys_rd_seq,       // sequence tag, a new one for every request
+	output           phys_byte_ovf,     // tied to 0 (see below)
 
-	// controller OUTPUTS consumed by fdc1772 (synced here into clkcpu)
-	input            phys_step_ack_tgl, // step complete (toggle)
-	input            phys_rd_done_tgl,  // read op complete (toggle)
-	input      [1:0] phys_rd_done_seq,  // seq of the op being completed (quasi-static
-	                                    // before rd_done_tgl; must match phys_rd_seq)
-	input      [4:0] phys_rd_result,    // RES_* code (informational)
+	// from the controller (synchronized into clkcpu below)
+	input            phys_step_ack_tgl, // step done (toggle)
+	input            phys_rd_done_tgl,  // operation done (toggle)
+	input      [1:0] phys_rd_done_seq,  // tag of the request that the done belongs to
+	input      [4:0] phys_rd_result,    // RES_* code of physical_1581_pkg.vhd
 	input            phys_rd_crc_err,   // data/id CRC error
 	input            phys_rd_rnf,       // record-not-found / not-ready family
 	input            phys_rd_deleted,   // deleted data mark seen
@@ -114,12 +121,12 @@ module fdc1772 #(
 	input      [7:0] phys_rd_r,
 	input      [7:0] phys_rd_n,
 
-	// external read FIFO port (read side is native clkcpu -> no sync needed)
+	// read FIFO (its read side runs on clkcpu)
 	output reg       phys_byte_rd_en,   // pop the FIFO head
 	input      [7:0] phys_byte_data,    // FIFO head byte (first-word-fall-through)
 	input            phys_byte_empty,   // FIFO empty
 
-	// live normalized drive state (level; synced into clkcpu below)
+	// state of the mechanism, levels (synchronized below)
 	input            phys_media_ready,
 	input            phys_index,
 	input            phys_track0,
@@ -128,48 +135,40 @@ module fdc1772 #(
 	input            phys_motor_on,
 	input            phys_head_settled,
 
-	// MEGA65 physical 1581 WRITE (issue #244): Write Sector / Write Track ride on
-	// the read-op request channel above (phys_rd_op 100 / 101, same toggle, seq
-	// tag, pending and done discipline). The bytes go through an external
-	// 4-deep Gray FIFO whose write side is native clkcpu (no sync on full/level);
-	// feed/lost/busy are 50 MHz levels, 2-FF synced below. Inert with phys_mode=0.
-	output reg       phys_wr_deleted,   // quasi-static with phys_rd_req_tgl: DAM F8 instead of FB (command a0)
-	output reg       phys_wr_precomp,   // quasi-static with phys_rd_req_tgl: precomp requested (command P = 0)
+	// MEGA65: Write Sector and Write Track use the request channel above (phys_rd_op 100 and 101)
+	// (MJoergen/C64MEGA65#244). The bytes go through a write FIFO of 4 bytes whose write side
+	// runs on clkcpu. Feed, lost and busy are levels of the 50 MHz domain.
+	output reg       phys_wr_deleted,   // with the request: data mark F8 instead of FB (bit a0)
+	output reg       phys_wr_precomp,   // with the request: precompensation (P = 0)
 	output reg       phys_wr_byte_wr,   // one-clkcpu push strobe into the write FIFO
 	output reg [7:0] phys_wr_byte_data, // the byte pushed with phys_wr_byte_wr
-	input            phys_wr_fifo_full, // write FIFO full (drive-domain native): DRQ source
-	input      [2:0] phys_wr_fifo_level,// write FIFO occupancy (drive-domain native, conservative-high;
-	                                    // ABI completeness, not used functionally: DRQ uses full)
+	input            phys_wr_fifo_full, // write FIFO full (clkcpu side): DRQ means "not full"
+	input      [2:0] phys_wr_fifo_level,// fill level of the write FIFO (not used)
 	input            phys_wr_feed,      // level: controller wants bytes (ID found / track op armed)
 	input            phys_wr_lost,      // level: a slot was served from an empty FIFO (sticky per op)
 	input            phys_wr_busy,      // level: writer not idle (gate open or tail draining)
 
-	// diagnostic event toggles + per-op presented-byte count (drive-clock
-	// domain; 2-FF-synced and counted in the QNICE diag device upstream).
-	// Toggles are never reset: each edge marks exactly one event.
+	// events for the diagnostic device (physical_1581_diag.vhd counts them). One edge is one
+	// event; the toggles are never reset.
 	output reg        phys_dbg_lost_tgl,      // presentation overwrote an unconsumed byte (LOST DATA)
-	output reg        phys_dbg_drain_tgl,     // a between-ops drain episode started
+	output reg        phys_dbg_drain_tgl,     // the drain of the read FIFO started
 	output reg        phys_dbg_staledone_tgl, // a done edge was ignored (seq mismatch / no op pending)
 	output reg        phys_dbg_busycmd_tgl,   // a non-Force-Interrupt command write while busy was ignored
 	output reg        phys_dbg_fin_tgl,       // a physical read op finalized (busy release)
-	output reg [10:0] phys_dbg_pres_cnt,      // bytes presented by the op just finalized
-	                                          // (quasi-static after each fin toggle)
-	output reg        phys_dbg_wr_fin_tgl,    // #244: a physical write op finalized (busy release)
-	output reg        phys_dbg_wr_wp_tgl,     // #244: a write command was refused by the WP pre-check
-	output reg        phys_dbg_wr_drop_tgl    // #244: a data-register write during a write op was
-	                                          //       dropped (FIFO full / after the 512th byte)
+	output reg [10:0] phys_dbg_pres_cnt,      // bytes presented by that op (stable after the toggle)
+	output reg        phys_dbg_wr_fin_tgl,    // a physical write op finalized (busy release)
+	output reg        phys_dbg_wr_wp_tgl,     // a write command was refused, the disk is protected
+	output reg        phys_dbg_wr_drop_tgl    // a write to the data register was dropped
+	                                          // (FIFO full, after the 512th byte, feed gone)
 );
 
 localparam SECTOR_SIZE = 11'd128 << SECTOR_SIZE_CODE;
 localparam WIDX = $clog2(FD_NUM);
 
 // -------------------------------------------------------------------------
-// MEGA65 (iverilog/#90): forward declarations. The signals below are read in
-// continuous assigns / always @(*) / wire initializers that appear textually
-// before their original declaration. Vivado accepts that; iverilog -g2012 does
-// not ("declared after use"). Declaring them here and turning the original
-// `wire x = expr` sites into plain `assign` (or dropping the duplicate `reg`)
-// is a pure reorder -- no logic change.
+// MEGA65: forward declarations. The signals below are used before the place
+// where MiSTer declares them; Vivado accepts that, iverilog does not. Their
+// original declarations further down became plain assigns.
 // -------------------------------------------------------------------------
 localparam FDC_REG_CMDSTATUS = 0;
 localparam FDC_REG_TRACK     = 1;
@@ -193,34 +192,31 @@ wire        fd_doubleside;
 wire [4:0]  fd_spt;
 reg         data_transfer_start;
 reg         data_transfer_done;
-// MEGA65 (C64MEGA65 #248): image-mode Write Sector with real-WD1772 first-byte
-// semantics, see label4 (wait + grace) and label2 (abort). data_transfer_abort is a
-// label4 -> label2 strobe like data_transfer_done.
+// MEGA65: in image mode Write Sector waits for the first byte like the real WD1772
+// (MJoergen/C64MEGA65#248): label4 waits, label2 ends the command on data_transfer_abort.
 reg         data_transfer_abort = 1'b0;
 reg         wr_first_wait       = 1'b0;   // data field deferred until the CPU loaded the data register
 reg   [5:0] wr_first_grace      = 6'd0;   // byte-times left of the first-byte allowance
-localparam  WR_FIRST_GRACE      = 6'd27;  // WD1772 (MFM): 22 byte-times from the ID-field CRC to the write-gate
-                                          // decision (the data AM follows 12 zero bytes and A1 A1 A1 FB later).
-                                          // The counter runs from the header START (floppy.v header = 6
-                                          // byte-times) and the abort fires on the byte clock that finds it at
-                                          // zero, i.e. on the 28th clock = 22 byte-times after the header end.
-reg         fd_hdr_d            = 1'b0;   // label2: fd_sector_hdr sampled at clk8m_en, for the header-start edge
+localparam  WR_FIRST_GRACE      = 6'd27;  // WD1772 (MFM): 22 byte times from ID CRC to write gate;
+                                          // counted from the start of the header (6 byte times in
+                                          // floppy.v), the abort comes on the 28th byte clock
+reg         fd_hdr_d            = 1'b0;   // fd_sector_hdr of the last clk8m tick, for fd_hdr_rise
 reg         sd_card_write;
 reg         sd_card_read;
 reg         cpu_rw_data;
 wire        sd_done_tgl_c;
 
 // -------------------------------------------------------------------------
-// MEGA65 physical 1581 (#90): CDC + state
+// MEGA65: physical mode, clock domain crossing and state
 // -------------------------------------------------------------------------
-// live level state 2-FF/iecdrv_sync'd into clkcpu
+// levels from the controller, synchronized into clkcpu
 wire       phys_media_ready_c, phys_index_c, phys_track0_c, phys_wprot_c;
 wire       phys_change_c, phys_motor_on_c, phys_head_settled_c;
 wire [4:0] phys_rd_result_c;
 wire       phys_rd_crc_err_c, phys_rd_rnf_c, phys_rd_deleted_c;
 wire [7:0] phys_rd_c_c;
 wire [1:0] phys_rd_done_seq_c;
-// inbound toggles synced into clkcpu (edge-detected against *_serviced below)
+// toggles from the controller, compared with their *_serviced copy below
 wire       phys_step_ack_c, phys_rd_done_c;
 
 iecdrv_sync      phys_mrdy_sync    (clkcpu, phys_media_ready,  phys_media_ready_c);
@@ -239,22 +235,15 @@ iecdrv_sync #(2) phys_dseq_sync    (clkcpu, phys_rd_done_seq,  phys_rd_done_seq_
 iecdrv_sync      phys_stepack_sync (clkcpu, phys_step_ack_tgl, phys_step_ack_c);
 iecdrv_sync      phys_rddone_sync  (clkcpu, phys_rd_done_tgl,  phys_rd_done_c);
 
-// MEGA65 (#244 write): the controller/writer levels of the write path, synced like
-// the read-path levels above (the FIFO full/level taps are native clkcpu).
+// MEGA65: the levels of the write path (full and level of the write FIFO are on clkcpu already)
 wire       phys_wr_feed_c, phys_wr_lost_c, phys_wr_busy_c;
 iecdrv_sync      phys_wfeed_sync   (clkcpu, phys_wr_feed,      phys_wr_feed_c);
 iecdrv_sync      phys_wlost_sync   (clkcpu, phys_wr_lost,      phys_wr_lost_c);
 iecdrv_sync      phys_wbusy_sync   (clkcpu, phys_wr_busy,      phys_wr_busy_c);
 
-// MEGA65 (#90 review): consume the rd-done toggle two clkcpu AFTER it resolves. The
-// controller writes the result flags/C byte/done seq in the SAME 50 MHz cycle it
-// flips the toggle, and every signal crosses through its own independent
-// iecdrv_sync -- whose two-sample agreement filter may resolve each signal one
-// destination cycle apart. Acting on the raw synced toggle could therefore latch
-// stale flags (a stale rnf/crc would report a clean status for an error result and
-// could wrongly continue a multi-sector chain; a stale done seq would misclassify
-// the completion). By the time the edge is two cycles old, every flag launched
-// with it is guaranteed stable.
+// MEGA65: the done toggle is used two clkcpu after its synchronizer. The controller changes the
+// result fields together with the toggle, but each of them passes its own synchronizer and may
+// arrive one cycle later. An old crc or rnf flag would report an error as a clean result.
 reg phys_rd_done_c_d1 = 1'b0;
 reg phys_rd_done_c_d2 = 1'b0;
 always @(posedge clkcpu) begin
@@ -262,7 +251,7 @@ always @(posedge clkcpu) begin
 	phys_rd_done_c_d2 <= phys_rd_done_c_d1;
 end
 
-// physical read/step engine state (clkcpu)
+// state of the physical engine (clkcpu)
 reg         phys_step_busy;         // waiting for a step ack
 reg         phys_rd_pending;        // a read op has been requested, not yet reported done
 reg         phys_reading;           // enable byte pace (drain the FIFO)
@@ -278,62 +267,33 @@ reg         phys_cmd_clear = 1'b0;  // 1-cycle: phys command accepted -> clear D
 reg         phys_set_sector;        // Read Address: write phys_c_l into sector reg
 reg  [7:0]  phys_step_tally;        // steps issued by the current command (RESTORE bound)
 
-// MEGA65 (#90 delivery v2): DISK-PACED presentation. The pace counter spaces
-// byte presentations like the real WD1772 moves bytes from its shift register
-// into the data register -- independent of the drive CPU. One DD MFM
-// byte-time is 32 us (256 ticks of the WD clock); PHYS_PACE_TICKS = 252 ticks
-// of clk8m_en, which is 8.000 MHz in the core (every second tick of the
-// drive's 16 MHz clock enable), are 31.5 us = 63 cycles of the 2 MHz drive
-// CPU, 1.6 % less than a byte-time (the worst-case latency of the ROM's
-// loop at $C969 is 34 cycles, doc/dev-fdd/rom_emu/README.md of C64MEGA65).
-// The pres counter and lost flag are per-op diagnostics/status (never gate
-// completion).
+// MEGA65: a physical read presents its bytes at the pace of the disk, like the real WD1772 moves
+// them from its shift register into the data register, whatever the CPU does. One byte on the disk
+// is 32 us. PHYS_PACE_TICKS = 252 ticks of clk8m_en (8 MHz) are 31.5 us = 63 cycles of the 2 MHz
+// CPU; the transfer loop of the 1581 ROM at $C969 needs at most 34 of them.
 localparam [7:0] PHYS_PACE_TICKS = 8'd252;
 reg  [7:0]  phys_pace_cnt = 8'd0;   // clk8m ticks until the next presentation (0 = expired)
 reg  [10:0] phys_pres_cnt = 11'd0;  // bytes PRESENTED this op (diagnostics only)
 reg         phys_lost_l   = 1'b0;   // phys LOST DATA flag (status bit 2, Type II/III)
 reg         phys_draining = 1'b0;   // drain-episode tracker for phys_dbg_drain_tgl
 
-// MEGA65 (#90 round 11): MINIMUM Type-I busy duration in phys mode. A zero-step
-// SEEK (track already equals the target) or a RESTORE with TR00 already active
-// completes in ~3 clk8m ticks (~380 ns) in this RTL, but the real WD1772's
-// internal microcode keeps busy set for on the order of a millisecond even
-// when no step pulses are needed. The 1581 ROM RELIES on that: its command
-// writer at $CBF4 spins in "wait busy-SET" ($CBFA: BIT $6000 / BEQ, one poll
-// every ~3.5 us at 2 MHz) AFTER writing the command -- a sub-microsecond busy
-// pulse is invisible to it and the DOS hangs forever with I set (motor frozen
-// on, LED frozen off, zero further WD traffic; observed on hardware when the
-// error-recovery job $C0 issued its re-positioning zero-step seek at $CB0F).
-// Type II/III ops are inherently slow (controller round trip >= ms) and Force
-// Interrupt must stay immediate, so only Type-I completion is gated. 12000
-// ticks ~= 1.5 ms, matching the real chip's order of magnitude (and the
-// rom_emu reference model's max(1,n)*1.5 ms). A command with steps lasts
-// longer than this anyway: n steps take n rate times (phys_rate_cnt below).
+// MEGA65: minimum BUSY time of a Type I command in physical mode. A Seek to the track where the
+// head is, or a Restore on track 0, would end after three clk8m ticks. The 1581 ROM writes the
+// command at $CBF4 and then waits until BUSY rises: it would miss such a short BUSY and hang. The
+// real chip stays busy for about a millisecond without a step, so we keep BUSY for 12000 ticks
+// (1.5 ms). The end of a physical write uses the same minimum.
 localparam [13:0] PHYS_T1_MIN_TICKS = 14'd12000;
 reg  [13:0] phys_t1_min_cnt = 14'd0; // clk8m ticks; Type-I may not finish before 0
 
-// MEGA65 (#257): step rate of a Type-I command in phys mode. As on a WD1772,
-// the rate bits r1 r0 of the command set the time from one step to the next
-// and from the last step to the end of the command: 6, 12, 2 or 3 ms (1581
-// ROM: r1 r0 = 00, or 01 if its probe of the CIA TOD clock at $C36A fails).
-// phys_rate_cnt is loaded when a step is requested; the seek FSM evaluates,
-// steps again, verifies or finishes only when it has run out AND the
-// controller has acknowledged the step. The acknowledge (3.03 ms after the
-// request, 4.03 ms after a reversal: direction setup, pulse and recovery of
-// the controller's step engine) stays the lower bound, so the pace is the
-// larger of the two. With the acknowledge first, the count runs out R-1
-// clk8m ticks after the request (R = phys_rate_ticks): a Seek or Restore
-// spends one tick in state 0, so its next request and its verify come R
-// ticks after the request and its end R+1 ticks after it; a Step, Step In or
-// Step Out goes from the acknowledge to state 2, so it ends R ticks after its
-// request, but with V = 1 its verify is requested after R-1 ticks, one tick
-// (125 ns) before the rate time has passed (state 2 also waits for
-// phys_head_settled_c, which the controller raises 18 ms after the pulse, so
-// with the controller this cannot be seen). Every accepted command clears
-// the count: on the WD1772 the rate delay is a part of the command, so a
-// Force Interrupt ends it with the command, and the next command starts at
-// once. Same table as step_rate_clk of the image path, 20 bits wide
-// (step_rate_clk wraps in 16 bits for 12 ms and above).
+// MEGA65: step rate of a Type I command in physical mode (MJoergen/C64MEGA65#257). As on a WD1772,
+// the rate bits r1 r0 set the time from one step to the next and from the last step to the end of
+// the command: 6, 12, 2 or 3 ms (the 1581 ROM uses 6 ms, 12 ms if its probe of the CIA at $C36A
+// fails). phys_rate_cnt is loaded when a step is requested, and the Type I machine goes on only when
+// it has run out AND the controller has acknowledged the step (3.03 ms, 4.03 ms after a change of
+// direction). So the slower of the two sets the pace. Every accepted command clears the count, as on
+// the real chip, where a Force Interrupt ends the rate time with the command. Same table as
+// step_rate_clk of the image path, but 20 bits wide (step_rate_clk wraps at 12 ms and above).
+// Details: C64MEGA65 repo, doc/developers/the-1581-book.md, section "The step rate"
 wire [19:0] phys_rate_ticks =
            (cmd[1:0]==2'b00)               ? (20'd6 *CLK_EN):   //  6ms
            (cmd[1:0]==2'b01)               ? (20'd12*CLK_EN):   // 12ms
@@ -343,21 +303,17 @@ wire [19:0] phys_rate_ticks =
                                              (20'd30*CLK_EN);   // 30ms
 reg  [19:0] phys_rate_cnt = 20'd0;   // clk8m ticks; the Type-I FSM waits while not 0
 
-// MEGA65 (#244): physical Write Sector / Write Track. A write op is issued on the
-// read-op channel (phys_rd_op 100 / 101) with the same seq tag, pending latch and
-// two-cycle-delayed done consume as a read; nothing comes back through the read
-// FIFO (phys_reading stays 0, the pacer is never armed, the idle drain keeps
-// eating any stray read-FIFO residue). The drive CPU feeds the bytes through the
-// data register: every data-register write while the op is active is pushed into
-// the external write FIFO (phys_wr_byte_wr), and DRQ is FIFO ROOM -- it rises only
-// once the controller asserts phys_wr_feed (ID found / track op armed), and then
-// stays up while the FIFO is not full and (Write Sector) fewer than 512 bytes were
-// accepted. The FIFO lets the CPU run at most three bytes ahead of the disk; a
-// late byte is the controller's business (00 slot + sticky phys_wr_lost). The op
-// completes on the tag-matched done once the writer is idle (phys_wr_busy_c = 0):
-// "done is defined at the output stage". A write-protected disk is refused here
-// before any request (status bit 6 alone), and like every write termination it
-// holds BUSY for PHYS_T1_MIN_TICKS so the ROM's $CBF4 wait-busy-SET poll sees it.
+// MEGA65: physical Write Sector and Write Track (MJoergen/C64MEGA65#244). A write is a request on the
+// channel of the reads (phys_rd_op 100 or 101) with the same tag, pending flag and done; nothing comes
+// back through the read FIFO. Every write of the CPU to the data register while the write is active
+// goes into the write FIFO. DRQ means "the FIFO has room": it rises only after the controller raised
+// phys_wr_feed (ID found, or the track write armed). The FIFO holds four bytes, so the CPU has more
+// slack than with the one data register of the real chip. A late byte is the business of the
+// controller (it writes 00 and sets phys_wr_lost). The write ends with its done when the writer is
+// idle, i.e. when the last cell is on the disk. A protected disk is refused before any request
+// (status bit 6 alone), and like every end of a write BUSY stays up for PHYS_T1_MIN_TICKS.
+// Details: C64MEGA65 repo, doc/developers/the-1581-book.md,
+// section "From the data register to the pins"
 localparam [4:0] PHYS_RES_WRITE_PROTECTED = 5'b01001;  // physical_1581_pkg RES_WRITE_PROTECTED
 localparam [4:0] PHYS_RES_LOST_DATA       = 5'b01011;  // physical_1581_pkg RES_LOST_DATA
 localparam [4:0] PHYS_RES_OK              = 5'b00000;  // physical_1581_pkg RES_OK
@@ -373,74 +329,49 @@ reg         phys_wr_reissue  = 1'b0; // deferred re-issue for a multiple-sector 
 reg  [10:0] phys_wr_cnt      = 11'd0;// data-register bytes accepted (pushed) by the current op
 reg         phys_wr_fed      = 1'b0; // the controller's feed was seen high during this op
 
-// Bytes are accepted while the op is active, for Write Sector until the 512th,
-// and -- once the controller's feed has been up -- only while it still is: the
-// controller drops feed when the op ends (index cut, tail, abort), and a byte
-// written after that (the DOS keeps feeding 4E until BUSY drops at the end of a
-// Write Track) must not become residue for the next op; like the real chip,
-// which ignores data-register writes after the command ended, it is dropped and
-// counted. A preload before the first feed is still accepted. DRQ additionally
-// needs the feed, FIFO room, no push in flight (the FIFO's full flag updates
-// on the push edge) and no open data-register access (the real chip clears DRQ
-// with the data-register write; the T65 keeps the select for the whole
-// 16-clkcpu bus cycle and strobes the write at its end, so the push lands late
-// in the open window).
+// MEGA65: a byte is taken while the write is active (Write Sector: up to the 512th) and, once the
+// feed was up, only while it still is. The controller drops the feed when the write ends, and the
+// 4E bytes that the DOS writes until BUSY falls after a Write Track must not stay in the FIFO for
+// the next write (the real chip ignores them, too). A byte written before the first feed is taken.
+// DRQ also needs room in the FIFO, no push in flight (full changes with the push) and no open
+// access to the data register: the T65 keeps the select for the whole bus cycle of 16 clkcpu and
+// writes at its end.
 wire phys_wr_accept = phys_wr_active && (phys_wr_track_op || phys_wr_cnt < SECTOR_SIZE)
                       && !(phys_wr_fed && !phys_wr_feed_c);
 wire phys_wr_drq_ok = phys_mode && phys_wr_accept && phys_wr_feed_c && !phys_wr_fifo_full
                       && !phys_wr_byte_wr && !(cpu_sel && cpu_addr == FDC_REG_DATA)
                       && !cpu_rw_data;
 
-// MEGA65 (#90 round 10 hardening): never present INTO an open drive-CPU READ
-// access of the WD data register. The T65 keeps cpu_sel/cpu_addr asserted for
-// the whole 2 MHz bus cycle (~16 clkcpu) and latches cpu_dout at the CLOSING
-// enable tick, so a paced presentation landing inside that window would
-//  (a) overwrite data_out mid-read: the CPU latches the NEW byte at its
-//      closing tick and then reads the same byte again at its DRQ -- one
-//      corrupted byte plus a duplicate, under clean status;
-//  (b) land in the same clkcpu as the registered drq_clr of that read (the
-//      drq register is clear-dominant), silently swallowing the byte's DRQ;
-//  (c) sample drq=1 for a byte consumed in that very cycle -> false LOST DATA.
-// Deferring while the access is open fixes all three with one mechanism: the
-// presentation proceeds on the next eligible clk8m tick after the access
-// closes. The deferral is bounded by the bus access length (~16 clkcpu, i.e.
-// ~0.5 us versus the 31.5 us pace) -- still disk-time-bounded, NOT consumption-
-// coupled: it waits for the bus cycle to close, never for the byte to be
-// consumed (back-to-back data-register reads are always separated by opcode
-// fetches, which deassert the select). A short-select implementation can drop
-// cpu_sel before the registered cpu_rw_data pulse clears DRQ, so that pulse is
-// a second mandatory exclusion window.
+// MEGA65: never present a byte into an open read of the data register. The T65 keeps cpu_sel for the
+// whole bus cycle (about 16 clkcpu) and takes cpu_dout at its end. A byte presented in that window
+// would give the CPU one byte twice, swallow a DRQ (drq is clear-dominant) or report a false LOST
+// DATA. The presentation waits until the access is over (about 0.5 us, against 31.5 us per byte), but
+// never until the byte was fetched. The cpu_rw_data pulse is a second window, for a CPU that drops
+// cpu_sel early.
 wire phys_cpu_rd_data_open = cpu_sel && cpu_rw && (cpu_addr == FDC_REG_DATA);
 
-// Physical bytes are SPECULATIVE until the controller has checked the complete
-// field CRC. The production 512-byte async FIFO is therefore also the sector
-// quarantine: presentation starts only after a tag-matched CLEAN done. An
-// error done drops phys_reading and the residue drain discards the FIFO without
-// ever asserting DRQ. This gives the proven WD/ROM side a completed-sector
-// transaction instead of exposing a live, unvalidated magnetic stream.
-//
-// Once released, presentation fires on a clk8m tick with the pace expired and
-// a byte available; it never waits for the previous byte to be consumed (A2).
-// The pace counter holds at 0 across a read-access deferral, so a pace-expired
-// presentation happens immediately after both exclusion windows close.
+// MEGA65: the read FIFO (512 bytes) is the quarantine: a byte from the disk is not valid until the
+// controller has checked the CRC of the whole field. Presentation starts only after a clean done
+// with the right tag. After an error done, phys_reading falls and the drain in label4 discards the
+// FIFO without a DRQ. Once released, a byte is presented whenever the pace has run out and a byte is
+// there; it never waits for the previous byte to be fetched.
+// Details: C64MEGA65 repo, doc/developers/the-1581-book.md,
+// section "The quarantine: delivery at disk pace"
 wire phys_present_now = phys_mode && phys_reading
                         && phys_done_latched && !phys_rnf_l && !phys_crc_l
                         && (phys_pace_cnt == 8'd0) && !phys_byte_empty
                         && !phys_cpu_rd_data_open && !cpu_rw_data;
 
-// controller INPUTS that are pure combinational (EXT_MOTOR=1 for the 1581, so
-// fd_motor == floppy_motor). phys_byte_ovf is tied low: fdc1772 only sees the
-// FIFO read side, so it cannot detect a write-side overrun -- the real
-// rdfifo full flag is wired to the controller at the top level, not through here.
+// MEGA65: EXT_MOTOR = 1 for the 1581, so fd_motor is floppy_motor. phys_byte_ovf is tied to 0:
+// fdc1772 sees only the read side of the read FIFO; main.vhd connects its full flag to the controller.
 assign phys_active       = phys_mode & floppy_reset;
 assign phys_cia_motor_on = floppy_motor;
 assign phys_cia_side     = floppy_side;
 assign phys_byte_ovf     = 1'b0;
 
-// MEGA65 (#90): the request toggles are NOT reset on floppy_reset (that would
-// inject a phantom edge into the controller); give them a defined power-up value
-// so the very first `~tgl` is a real edge (FPGA config value; matches HW). The
-// same applies to the sequence tag and the diagnostic event toggles.
+// MEGA65: the toggles are never reset by floppy_reset (that would be a phantom event for the
+// controller), so they and the other outputs of physical mode get their start value from the
+// configuration of the FPGA.
 initial begin
 	phys_step_req_tgl  = 1'b0;
 	phys_rd_req_tgl    = 1'b0;
@@ -452,7 +383,7 @@ initial begin
 	phys_dbg_busycmd_tgl   = 1'b0;
 	phys_dbg_fin_tgl       = 1'b0;
 	phys_dbg_pres_cnt      = 11'd0;
-	// MEGA65 (#244): write-path outputs and diagnostic toggles (same rule)
+	// write path
 	phys_wr_deleted        = 1'b0;
 	phys_wr_precomp        = 1'b0;
 	phys_wr_byte_wr        = 1'b0;
@@ -466,9 +397,8 @@ end
 // --------------------- IO controller image handling ----------------------
 // -------------------------------------------------------------------------
 
-// MEGA65 (D81 enable): sd_lba is computed combinationally here from the (clkcpu-domain,
-// quasi-static) track/sector, but DRIVEN onto the output by the clk_sys SD FSM (label3),
-// which latches this stable value at the start of each transfer. See sd_lba_comb -> sd_lba.
+// MEGA65: sd_lba_comb comes from track and sector (clkcpu, stable during a transfer); the SD state
+// machine on clk_sys (label3) latches it into sd_lba at the start of each transfer.
 reg [31:0] sd_lba_comb;
 always @(*) begin
 	case (SECTOR_SIZE_CODE)
@@ -613,19 +543,12 @@ reg drq_set;
 always @(posedge clkcpu)
 	cpu_rw_data <= ~cpu_selD && cpu_sel && cpu_addr == FDC_REG_DATA;
 
-// MEGA65 (#90 delivery v2): accepting a Type-I/II/III command in phys mode also
-// clears DRQ (phys_cmd_clear, 1 cycle) -- real-WD1772 command-start semantics.
-// In image mode (C64MEGA65 #248) the acceptance of a Type-I/II/III command clears DRQ
-// as well, straight from cmd_rx -- the same event on which label4 clears LOST DATA. Now
-// that LOST DATA is sticky for the whole command, a DRQ left over from an aborted earlier
-// command must not be mistaken for a missed byte of the new one; the real chip clears
-// DRQ on command acceptance too. cmd_rx is low again two clkcpu cycles after BUSY rose,
-// the first drq_set of the new command comes at least one clk8m_en tick later.
-// MEGA65 (#244): during a physical write op (and on the clkcpu after it ends) DRQ
-// is held clear whenever the FIFO-room condition phys_wr_drq_ok is false -- the
-// DRQ register then tracks feed/room/512-limit one clkcpu late, conservatively
-// (set needs the condition on two consecutive cycles, clear needs it false once).
-// The term is zero with phys_mode=0.
+// MEGA65: accepting a Type I, II or III command clears DRQ, as on the real chip: in physical mode
+// through phys_cmd_clear, in image mode directly from cmd_rx (MJoergen/C64MEGA65#248). LOST DATA is
+// sticky for the whole command, so a DRQ left over from an aborted command must not count as a missed
+// byte of the new one. (cmd_rx falls two clkcpu after BUSY rose, before the first drq_set of the new
+// command.) During a physical write, DRQ is held clear while phys_wr_drq_ok is false, so it follows
+// feed, room and the 512-byte limit one clkcpu late.
 wire drq_clr = !floppy_reset || cpu_rw_data || phys_cmd_clear
             || (!phys_mode && cmd_rx && !cmd_type_4)
             || (phys_mode && (phys_wr_active || phys_wr_active_d) && !phys_wr_drq_ok);
@@ -635,17 +558,11 @@ always @(posedge clkcpu) begin
 	else if(drq_set) drq <= 1'b1;
 end
 
-// MEGA65 (#244): physical write -- data-register writes into the write FIFO. Every
-// CPU write to the data register while a write op accepts bytes is one push (the
-// T65 write strobe cpu_we is one clkcpu). A byte written after the op was issued
-// but before the controller feeds (a driver that preloads the data register, like
-// the image path's data_in_valid case) is simply the first byte in the FIFO. A
-// write while the FIFO is full, after the 512th byte of a Write Sector, or after
-// the feed of the op fell is dropped and marked on phys_dbg_wr_drop_tgl (never
-// for a DRQ-driven CPU inside the op -- DRQ is the inverse of full -- but normal
-// for the trailing 4E bytes the DOS writes after a Write Track's ending index).
-// The accepted count and the fed flag restart while no write op is active, so
-// they are zero at every issue.
+// MEGA65: physical write, from the data register into the write FIFO. Every CPU write to the data
+// register while phys_wr_accept is one push. A byte written before the controller feeds (a preload)
+// is the first byte in the FIFO. A write while the FIFO is full, after the 512th byte or after the
+// feed fell is dropped and counted (phys_dbg_wr_drop_tgl): normal for the 4E bytes that the DOS
+// writes after the end of a Write Track. Count and fed flag are zero while no write is active.
 always @(posedge clkcpu) begin : label_wr
 	phys_wr_byte_wr  <= 1'b0;
 	phys_wr_active_d <= phys_wr_active;
@@ -678,6 +595,9 @@ wire       fdn_sector_hdr[FD_NUM];
 wire       fdn_sector_data[FD_NUM];
 wire       fdn_dclk[FD_NUM];
 
+// MEGA65: CAUTION: everything that the generate block below uses has to be declared above it.
+// Vivado binds a name that is declared later to a new, undriven net inside the generate block
+// and only warns ("does not have driver"); then a D81 never becomes ready (MJoergen/C64MEGA65#91).
 reg [WIDX:0] fdn;
 always @(*) begin : label1
 	integer i;
@@ -737,29 +657,26 @@ wire       fd_ready       = fd_any ? fdn_ready[fdn]       : 1'b0;
 wire [6:0] fd_track       = fd_any ? fdn_track[fdn]       : 7'd0;
 wire [4:0] fd_sector      = fd_any ? fdn_sector[fdn]      : 5'd0;
 wire       fd_sector_hdr  = fd_any ? fdn_sector_hdr[fdn]  : 1'b0;
-// MEGA65 (C64MEGA65 #248): a data phase may only start on a sector header that BEGINS
-// after the command was accepted -- the real chip has to see the whole ID field. Starting
-// on the header LEVEL let a command that arrived mid-header start at once, which gave the
-// drive CPU as little as one byte clock for the first byte of Read Address / Read Sector.
-// Used for Read Sector and Read Address. Write Sector keeps the level start: its data
-// field only begins once the CPU has loaded the first byte (wr_first_wait below), so a
-// command that arrives mid-header is safe either way, and waiting for the next header
-// would cost a revolution exactly in the timing window of issue #248.
+// MEGA65: Read Sector and Read Address start only on a sector header that begins after the command
+// was accepted, because the real chip has to see the whole ID field (MJoergen/C64MEGA65#248). With the
+// level, a command that comes in the middle of a header would leave the CPU less than a byte time
+// for its first byte.
+// Write Sector keeps the level: its data field waits for the first byte anyway (wr_first_wait), and
+// waiting for the next header would cost a revolution.
 wire       fd_hdr_rise    = fd_sector_hdr & ~fd_hdr_d;
 //wire     fd_sector_data = fd_any ? fdn_sector_data[fdn] : 1'b0;
 wire       fd_dclk_en     = fd_any ? fdn_dclk[fdn]        : 1'b0;
 wire       fd_present     = fd_any ? fdn_present[fdn]     : 1'b0;
 wire       fd_writeprot   = fd_any ? img_wp[fdn]          : 1'b1;
 
-assign     fd_doubleside  = fdn_doubleside[fdn];   // MEGA65 (#90): forward-declared above
-assign     fd_spt         = fdn_spt[fdn];          // MEGA65 (#90): forward-declared above
+assign     fd_doubleside  = fdn_doubleside[fdn];   // MEGA65: declared above
+assign     fd_spt         = fdn_spt[fdn];          // MEGA65: declared above
 
-// MEGA65 (#90): in phys_mode PA1 ready sense comes from the physical controller.
+// MEGA65: in physical mode READY (CIA PA1) comes from the controller
 assign floppy_ready = phys_mode ? phys_media_ready_c : (fd_ready && fd_present);
 
-// MEGA65 (#90 bring-up): index source for the WD's own index-based housekeeping
-// (motor idle timeout, spin-up countdown, Force-Interrupt-on-index) -- the real
-// mechanism index in phys mode, the image floppy model otherwise.
+// MEGA65: the index that the WD1772 itself uses (motor timeout, spin-up, Force Interrupt on index):
+// the one of the mechanism in physical mode, the one of the image model otherwise
 wire fd_index_eff = phys_mode ? phys_index_c : fd_index;
 
 // -------------------------------------------------------------------------
@@ -802,7 +719,7 @@ reg [15:0] step_rate_cnt;
 reg [23:0] delay_cnt;
 
 assign floppy_step = step_in | step_out;
-assign fdc_busy    = busy;   // MEGA65 (D81 drive LED): WD1772 command-busy -> 1581 activity LED (clkcpu domain, no CDC)
+assign fdc_busy    = busy;   // MEGA65: for the drive LED (clkcpu domain)
 
 // flag indicating that a "step" is in progress
 wire step_busy = (step_rate_cnt != 0);
@@ -832,15 +749,14 @@ always @(posedge clkcpu) begin : label2
 	track_clear_strobe <= 1'b0;
 	irq_set <= 1'b0;
 
-	// MEGA65 (#90): 1-cycle physical-mode strobes
+	// MEGA65: strobes of physical mode
 	phys_set_sector <= 1'b0;
 	phys_rd_start   <= 1'b0;
 	phys_cmd_clear  <= 1'b0;
 
-	// MEGA65 (D81 enable): sd_io_idle is the CDC-safe replacement for the old
-	// `sd_state == SD_IDLE` gate (sd_state now lives in clk_sys, label3). It is cleared
-	// in the very cycle/branch that issues an SD request (race-free) and set again here
-	// when the clk_sys SD FSM toggles sd_done_tgl (synced to clkcpu as sd_done_tgl_c).
+	// MEGA65: sd_io_idle replaces the check sd_state == SD_IDLE, because sd_state is in clk_sys
+	// now (label3). It is cleared in the branch that issues an SD request and set again when the
+	// SD state machine toggles sd_done_tgl.
 	sd_done_tgl_cD <= sd_done_tgl_c;
 	if (sd_done_tgl_c ^ sd_done_tgl_cD) sd_io_idle <= 1'b1;
 
@@ -860,9 +776,8 @@ always @(posedge clkcpu) begin : label2
 		data_transfer_state <= 2'b00;
 		RNF <= 1'b0;
 
-		// MEGA65 (#90): physical engine reset (toggle OUTPUTS are left untouched to
-		// avoid a phantom edge; the *_serviced trackers are re-armed to the current
-		// synced value so no stale ack/done is seen after reset).
+		// MEGA65: physical engine. The toggle outputs keep their value (no phantom edge), and the
+		// *_serviced copies take the current value, so no old acknowledge or done counts.
 		phys_step_busy    <= 1'b0;
 		phys_rd_pending   <= 1'b0;
 		phys_reading      <= 1'b0;
@@ -875,7 +790,7 @@ always @(posedge clkcpu) begin : label2
 		phys_rate_cnt   <= 20'd0;
 		phys_step_ack_serviced <= phys_step_ack_c;
 		phys_rd_done_serviced  <= phys_rd_done_c_d2;
-		// MEGA65 (#244): physical write engine reset (phys-only registers)
+		// MEGA65: physical write engine
 		phys_wr_op       <= 1'b0;
 		phys_wr_active   <= 1'b0;
 		phys_wr_track_op <= 1'b0;
@@ -888,7 +803,7 @@ always @(posedge clkcpu) begin : label2
 		sd_card_read <= 0;
 		sd_card_write <= 0;
 		data_transfer_start <= 1'b0;
-		fd_hdr_d <= fd_sector_hdr;   // MEGA65 (C64MEGA65 #248): header-start edge, see fd_hdr_rise
+		fd_hdr_d <= fd_sector_hdr;   // MEGA65: see fd_hdr_rise
 
 		// disable step signal after 1 msec
 		if(step_pulse_cnt != 0) 
@@ -906,7 +821,7 @@ always @(posedge clkcpu) begin : label2
 		if(delay_cnt != 0)
 			delay_cnt <= delay_cnt - 1'd1;
 
-		// MEGA65 (#90 round 11): minimum Type-I busy time (see declaration)
+		// MEGA65: minimum BUSY time of a Type I command (see declaration)
 		if(phys_t1_min_cnt != 0)
 			phys_t1_min_cnt <= phys_t1_min_cnt - 14'd1;
 
@@ -921,7 +836,7 @@ always @(posedge clkcpu) begin : label2
 			sector_not_found <= 1'b0;
 			data_transfer_state <= 2'b00;
 
-			// MEGA65 (#90): start every command from a clean physical-engine state
+			// MEGA65: every command starts with a clean physical engine
 			phys_rd_pending   <= 1'b0;
 			phys_reading      <= 1'b0;
 			phys_done_latched <= 1'b0;
@@ -929,16 +844,12 @@ always @(posedge clkcpu) begin : label2
 			phys_step_busy    <= 1'b0;
 			phys_reissue      <= 1'b0;
 			phys_step_tally   <= 8'd0;
-			// MEGA65 (#257): no rate time survives into the next command, and a
-			// Type-I command starts by evaluating itself. A Force Interrupt can
-			// leave seek_state at 1 (waiting for the acknowledge), 2 (the rate
-			// time of a Step; the settle time and the verify of a command with
-			// V = 1) or 3 (minimum busy time); without this the next Type-I
-			// command would start there: step in the old direction, or finish
-			// without stepping. Image mode keeps the upstream behavior.
+			// MEGA65: no rate time survives into the next command, and a Type I command starts in
+			// state 0. A Force Interrupt can leave seek_state at 1, 2 or 3, and the next command would
+			// step in the old direction or end without a step. Image mode keeps the MiSTer behavior.
 			phys_rate_cnt     <= 20'd0;
 			if (phys_mode) seek_state <= 2'd0;
-			// MEGA65 (#244): ... including the physical write engine
+			// ... and the physical write engine
 			phys_wr_op        <= 1'b0;
 			phys_wr_active    <= 1'b0;
 			phys_wr_track_op  <= 1'b0;
@@ -951,15 +862,13 @@ always @(posedge clkcpu) begin : label2
 				// 'h' flag '0' -> wait for spin up
 				if (!motor_on && !cmd[3]) motor_spin_up_sequence <= 6;   // wait for 6 full rotations
 
-				// MEGA65 (#90 delivery v2): real-WD1772 command-start semantics --
-				// accepting a command clears DRQ, LOST DATA and the latched result
-				// flags. phys_cmd_clear reaches the DRQ clear and the delivery
-				// block (which owns phys_lost_l). Image mode untouched.
+				// MEGA65: as on the real chip, accepting a command clears DRQ, LOST DATA and the
+				// result flags (phys_cmd_clear goes to drq_clr and to label4, which owns phys_lost_l)
 				if (phys_mode) begin
 					phys_cmd_clear <= 1'b1;
 					phys_rnf_l <= 1'b0; phys_crc_l <= 1'b0; phys_del_l <= 1'b0;
-					phys_wr_wp_l <= 1'b0; phys_wr_lost_l <= 1'b0;   // #244: write status flags
-					// round 11: arm the minimum Type-I busy time (see declaration)
+					phys_wr_wp_l <= 1'b0; phys_wr_lost_l <= 1'b0;   // write status flags
+					// minimum BUSY time (see PHYS_T1_MIN_TICKS)
 					if (cmd_type_1) phys_t1_min_cnt <= PHYS_T1_MIN_TICKS;
 				end
 			end
@@ -972,7 +881,7 @@ always @(posedge clkcpu) begin : label2
 				// From Hatari: Starting a Force Int command when idle should set the motor bit and clear the spinup bit (verified on STF)
 				if (!busy) motor_on <= 1'b1;
 
-				// MEGA65 (#90): abort any in-flight physical operation
+				// MEGA65: cancel a running physical operation
 				if (phys_mode) begin
 					phys_rd_cancel_tgl <= ~phys_rd_cancel_tgl;
 					phys_rd_pending    <= 1'b0;
@@ -981,9 +890,8 @@ always @(posedge clkcpu) begin : label2
 					phys_verify        <= 1'b0;
 					phys_step_busy     <= 1'b0;
 					phys_reissue       <= 1'b0;
-					// #244: a write op is cancelled the same way; DRQ falls through
-					// the phys_wr_active term of drq_clr, the controller closes WGATE
-					// and completes with its own tag (ignored: nothing pending).
+					// a write as well: DRQ falls (drq_clr), the controller closes the write gate
+					// and answers with a done of the old tag, which is ignored
 					phys_wr_op         <= 1'b0;
 					phys_wr_active     <= 1'b0;
 					phys_wr_track_op   <= 1'b0;
@@ -995,18 +903,15 @@ always @(posedge clkcpu) begin : label2
 
 		// execute command if motor is not supposed to be running or
 		// wait for motor spinup to finish
-		// MEGA65 (#90): in phys_mode the controller owns spin-up/readiness (and the
-		// image-mode index pulses do not exist), so do not gate on motor_spin_up_done.
+		// MEGA65: in physical mode spin-up and READY are the business of the controller, so
+		// motor_spin_up_done does not gate here
 		if(busy && (phys_mode ? 1'b1 : motor_spin_up_done) && !step_busy && !delaying) begin
 
 			// ------------------------ TYPE I -------------------------
 			if(cmd_type_1) begin
-				// MEGA65 (#90): in phys_mode Type-I commands run UNCONDITIONALLY, like
-				// on the real WD1772 (the 177x has no READY input; only the 179x gated
-				// commands on readiness). The 1581 DOS has to be able to step whatever
-				// the mechanism reports: it answers a disk change with a Step In and a
-				// Step Out before it examines READY, and a completed step is what
-				// clears the disk-change latch. track0 still comes from the controller.
+				// MEGA65: in physical mode Type I commands run without READY, as on the real WD1772,
+				// which has no READY input. The 1581 DOS answers a disk change with a Step In and a
+				// Step Out before it looks at READY, and only a step clears the disk change latch.
 				if(!phys_mode && !fd_present) begin
 					// no image/disk selected -> send irq after 6 ms
 					if (!notready_wait) begin
@@ -1019,9 +924,7 @@ always @(posedge clkcpu) begin : label2
 					end
 				end else
 				if (phys_mode && phys_rate_cnt != 0) begin
-					// MEGA65 (#257): the rate time of the last step runs (see the
-					// phys_rate_cnt declaration): no evaluation, no next step, no
-					// verify and no end of the command before the count has run out.
+					// MEGA65: wait for the rate time of the last step (see phys_rate_cnt)
 				end else
 				// evaluate command
 				case (seek_state)
@@ -1032,11 +935,8 @@ always @(posedge clkcpu) begin : label2
 							track_clear_strobe <= 1'b1;
 							seek_state <= 2;
 						end else if (phys_mode && phys_step_tally == 8'd255) begin
-							// MEGA65 (#90 review): real-WD1772 RESTORE bound -- if TR00
-							// never asserts after 255 step pulses (mechanism absent or
-							// track0 sensor broken), terminate with Seek Error + INTRQ
-							// instead of stepping forever with busy stuck high. (The
-							// image path needs no bound: fd_track reaches 0 by construction.)
+							// MEGA65: as the real WD1772, give up after 255 steps without track 0
+							// (no mechanism, broken sensor) with a seek error
 							RNF <= 1'b1;
 							seek_state <= 3;
 						end else begin
@@ -1073,11 +973,11 @@ always @(posedge clkcpu) begin : label2
 				// do the step
 				1: begin
 					if (phys_mode) begin
-						// MEGA65 (#90): one acknowledged physical STEP. Do not advance the
-						// seek FSM here -- the synced step-ack (central block) does that.
-						// MEGA65 (#257): the rate time of this step starts with the
-						// request; loaded 2 short, the next request (state 0, then 1)
-						// comes phys_rate_ticks clk8m ticks after this one.
+						// MEGA65: one physical step; its acknowledge (handshake block below) moves
+						// seek_state on. The rate time starts with the request. It is loaded 2 short:
+						// with state 0 and then 1, the next request comes phys_rate_ticks ticks after
+						// this one. (A Step with V = 1 requests its verify one tick early; state 2
+						// waits 18 ms for the head to settle anyway.)
 						if (!phys_step_busy) begin
 							phys_step_outward <= step_dir;          // 1 = toward track 0
 							phys_step_req_tgl <= ~phys_step_req_tgl;
@@ -1116,8 +1016,8 @@ always @(posedge clkcpu) begin : label2
 				2: begin
 					if (phys_mode) begin
 						if (cmd[2]) begin
-							// MEGA65 (#90): after the last step wait for head-settle, then
-							// issue a physical VERIFY read op (completion routes to finish).
+							// MEGA65: wait for the head to settle, then send a verify request
+							// (the finalize below ends the command)
 							if (phys_head_settled_c && !phys_rd_pending && !phys_verify) begin
 								phys_rd_op      <= 3'b010;    // RDOP_VERIFY (streams no bytes)
 								phys_rd_track   <= track;
@@ -1141,10 +1041,7 @@ always @(posedge clkcpu) begin : label2
 
 				// finish
 				3: begin
-					// MEGA65 (#90 round 11): in phys mode hold busy until the
-					// minimum Type-I busy time has elapsed -- a zero-step seek or
-					// restore must stay observable to the ROM's wait-busy-set poll
-					// (see the PHYS_T1_MIN_TICKS declaration). Image mode unchanged.
+					// MEGA65: in physical mode BUSY stays up for the minimum time (PHYS_T1_MIN_TICKS)
 					if (!phys_mode || phys_t1_min_cnt == 14'd0) begin
 						busy <= 1'b0;
 						irq_set <= 1'b1; // emit irq when command done
@@ -1156,16 +1053,13 @@ always @(posedge clkcpu) begin : label2
 
 			// ------------------------ TYPE II -------------------------
 			if(cmd_type_2 && phys_mode) begin
-				// MEGA65 (#90): physical Type-II. Read Sector issues one physical read
-				// op (streamed via the external FIFO, finished on rd_done). Every
-				// accepted op completes ONLY through the controller done handshake --
-				// there is NO unilateral WD-side completion (a not-ready mechanism is
-				// bounded by the controller at ~1.1 s -> RES_NOT_READY, an unmatched
-				// search at 5 index edges / 1.3 s -> RNF), so the controller can never
-				// be left running an op the WD already gave up on (that desync paired
-				// a stale result with the next command). Write Sector (#244) issues
-				// one physical write op on the same channel and is fed through the
-				// external write FIFO (never sd_card_write, never the image FIFO).
+				// MEGA65: physical Type II. Read Sector sends one read request; the bytes come
+				// through the read FIFO. A request ends only with the done of the controller, the
+				// WD1772 never gives up on its own (the controller ends a missing READY after 1.1 s
+				// and a search after 5 index edges or 1.3 s). Otherwise the controller could still
+				// run a request that the WD1772 has dropped, and its result would end the next
+				// command. Write Sector is a write request on the same channel, fed through the
+				// write FIFO.
 				if (cmd[7:5] == 3'b100) begin
 					// read sector
 					if (!phys_rd_pending && !phys_done_latched && !phys_reissue) begin
@@ -1180,15 +1074,10 @@ always @(posedge clkcpu) begin : label2
 						phys_rd_start   <= 1'b1;
 					end
 				end else if (cmd[7:5] == 3'b101) begin
-					// MEGA65 (#244): physical Write Sector (spec 5.1). On the first
-					// execute tick: write-protect pre-check (the real chip samples
-					// /WPRT at command start), else issue the op like a read --
-					// track/side/sector from the registers, a0 -> deleted DAM,
-					// P = 0 -> precomp, fresh seq tag, pending. phys_reading stays 0
-					// (no read bytes come back). Every write termination holds
-					// BUSY for the minimum busy time (PHYS_T1_MIN_TICKS, armed
-					// here; a real op lasts >= 17 ms so it never delays one), so
-					// an immediate refusal is still seen by the ROM's $CBF4 poll.
+					// MEGA65: physical Write Sector. On the first tick check write protect (the real
+					// chip samples it at the start of the command), otherwise send the request like
+					// a read. Every end of a write keeps BUSY for at least PHYS_T1_MIN_TICKS, so that
+					// the ROM sees even an immediate refusal (a real write lasts 17 ms or more).
 					if (!phys_rd_pending && !phys_done_latched && !phys_wr_reissue && !phys_wr_wpterm) begin
 						phys_t1_min_cnt <= PHYS_T1_MIN_TICKS;
 						if (phys_wprot_c) begin
@@ -1258,7 +1147,7 @@ always @(posedge clkcpu) begin : label2
 								// we are busy until the right sector header passes under 
 								// the head and the sd-card controller indicates the sector
 								// is in the fifo
-								if(fd_ready && fd_hdr_rise && (fd_sector == sector)) data_transfer_start <= 1'b1;   // MEGA65 (#248): header START
+								if(fd_ready && fd_hdr_rise && (fd_sector == sector)) data_transfer_start <= 1'b1;   // MEGA65: header start
 
 								if(data_transfer_done) begin
 									data_transfer_state <= 2'b00;
@@ -1295,11 +1184,9 @@ always @(posedge clkcpu) begin : label2
 							2'b10: begin
 								// CPU phase
 								if (fifo_cpuptr == 0 && fd_ready && fd_sector_hdr && (fd_sector == sector)) data_transfer_start <= 1'b1;
-								// MEGA65 (C64MEGA65 #248): the CPU did not load the first byte within
-								// the allowance (label4): terminate like the real WD1772 -- LOST DATA
-								// (sticky, set by label4), nothing written, no multi-sector
-								// continuation, interrupt as for every command end. Checked before
-								// data_transfer_done so that the two can never both act in one tick.
+								// MEGA65: the first byte did not come in time (label4): end like the real
+								// WD1772, with LOST DATA (set by label4), nothing written and no next
+								// sector. Checked before data_transfer_done, so only one of them acts.
 								if (data_transfer_abort) begin
 									data_transfer_state <= 2'b00;
 									busy <= 1'b0;
@@ -1332,14 +1219,11 @@ always @(posedge clkcpu) begin : label2
 
 			// ------------------------ TYPE III -------------------------
 			if(cmd_type_3 && phys_mode) begin
-				// MEGA65 (#90): physical Type-III. Read Address issues a physical
-				// READ_ADDRESS op; the controller streams the 6 reply bytes
-				// (C,H,R,N,CRC-hi,CRC-lo) through the FIFO and, on completion, WD
-				// copies C into the sector register. Like Type-II, the op completes
-				// ONLY through the controller done handshake (not-ready is bounded
-				// there); no unilateral WD-side completion. Write Track (#244) is a
-				// physical write op like Write Sector; Read Track is not physically
-				// supported and simply finishes (as upstream fakes it).
+				// MEGA65: physical Type III. Read Address sends a request, the controller pushes the
+				// six bytes C, H, R, N, CRC high, CRC low through the read FIFO, and at the end C goes
+				// into the sector register. Like Type II it ends only with the done of the controller.
+				// Write Track is a write request like Write Sector. Read Track is not supported and
+				// ends at once, as in the image path.
 				if (cmd[7:4] == 4'b1100) begin
 					// read address
 					if (!phys_rd_pending && !phys_done_latched) begin
@@ -1354,11 +1238,9 @@ always @(posedge clkcpu) begin : label2
 						phys_rd_start   <= 1'b1;
 					end
 				end else if (cmd[7:4] == 4'b1111) begin
-					// MEGA65 (#244): physical Write Track (spec 5.1). Same acceptance,
-					// WP pre-check and minimum busy as Write Sector; the request
-					// carries track/side for diagnostics only. The controller raises
-					// feed at once and runs index to index; the WD does not count
-					// tokens (no 512 limit) -- DRQ is FIFO room until the done.
+					// MEGA65: physical Write Track, with the same checks and minimum BUSY as Write
+					// Sector. The controller raises the feed at once and writes from index to index.
+					// No 512-byte limit here: DRQ is FIFO room until the done.
 					if (!phys_rd_pending && !phys_done_latched && !phys_wr_wpterm) begin
 						phys_t1_min_cnt <= PHYS_T1_MIN_TICKS;
 						if (phys_wprot_c) begin
@@ -1412,7 +1294,7 @@ always @(posedge clkcpu) begin : label2
 					// read address
 					if(cmd[7:4] == 4'b1100) begin
 						// we are busy until the next setor header passes under the head
-						if(fd_ready && fd_hdr_rise)   // MEGA65 (#248): header START, see fd_hdr_rise
+						if(fd_ready && fd_hdr_rise)   // MEGA65: header start, see fd_hdr_rise
 							data_transfer_start <= 1'b1;
 
 						if(data_transfer_done) begin
@@ -1425,11 +1307,9 @@ always @(posedge clkcpu) begin : label2
 		end
 
 		// ---------------------------------------------------------------------
-		// MEGA65 (#90): physical step-ack + read-completion handshakes. Runs on
-		// clk8m_en, outside the execute gate, so it advances the seek FSM and
-		// finalizes a read even while the WD is otherwise idle-waiting. Toggles
-		// are compared against their *_serviced copy (level compare -> no lost
-		// edge across the 50 MHz -> clkcpu CDC).
+		// MEGA65: handshakes of physical mode: step acknowledge, done, end of an
+		// operation. Runs on every clk8m tick, outside of the execute gate above.
+		// A toggle counts when it differs from its *_serviced copy.
 		// ---------------------------------------------------------------------
 		if (phys_mode) begin
 			// one physical STEP acknowledged -> advance the Type-I seek FSM
@@ -1442,22 +1322,14 @@ always @(posedge clkcpu) begin : label2
 				end
 			end
 
-			// controller reported a read op done -> latch its result flags. The
-			// two-cycle-delayed copy of the synced toggle is used so the flags
-			// (synchronized independently) are guaranteed stable -- see the
-			// phys_rd_done_c_d1/_d2 comment at the synchronizers.
-			//
-			// MEGA65 (#90 delivery v2): the done must carry the CURRENT op's
-			// sequence tag (phys_rd_done_seq echoes the seq the controller
-			// accepted; cancelled/aborted ops complete with THEIR OWN seq). A
-			// done whose tag mismatches -- or that arrives with no op pending --
-			// is CONSUMED (the serviced tracker advances) but IGNORED, so a
-			// stale result can never pair with a newer command (wrong-sector
-			// data under clean status). Each ignore toggles the staledone diag.
-			// KNOWN ACCEPTED HOLE (documented, not fixed): a QNICE-domain-only
-			// reset mid-op idles the controller without a done toggle, leaving
-			// the WD busy; in M2M the QNICE reset never occurs without the
-			// accompanying core reset, which clears this engine via floppy_reset.
+			// The controller reports a done: latch the result (phys_rd_done_c_d2, see the
+			// synchronizers). The done has to carry the tag of the current request; a cancelled
+			// request ends with its own tag. A done with another tag, or with no request pending,
+			// is consumed and ignored (phys_dbg_staledone_tgl), so an old result can never end a
+			// newer command.
+			// Known hole: a reset of the QNICE domain alone in the middle of a request leaves the
+			// WD1772 busy. In M2M a QNICE reset always comes with the reset of the core, which
+			// clears this engine through floppy_reset.
 			if (phys_rd_done_c_d2 != phys_rd_done_serviced) begin
 				phys_rd_done_serviced <= phys_rd_done_c_d2;
 				if (phys_rd_pending && phys_rd_done_seq_c == phys_rd_seq) begin
@@ -1467,14 +1339,12 @@ always @(posedge clkcpu) begin : label2
 					phys_c_l   <= phys_rd_c_c;
 					phys_rd_pending   <= 1'b0;
 					phys_done_latched <= 1'b1;
-					// A failed capture is not sector data. Close presentation and
-					// let the existing residue path discard every quarantined byte.
+					// an error: no presentation, the drain discards the bytes in the FIFO
 					if (phys_rd_rnf_c || phys_rd_crc_err_c)
 						phys_reading <= 1'b0;
-					// MEGA65 (#244): a write op stops taking bytes (DRQ falls) and
-					// latches its status: WP appears ALONE (the $CD5A table maps WP
-					// with CRC/RNF to garbage job codes), LOST DATA is the sticky
-					// lost level sampled here or the first-byte / token abort.
+					// a write stops taking bytes and latches its status. Write protect comes alone
+					// (the table at $CD5A turns it together with CRC or RNF into wrong job codes);
+					// LOST DATA is the lost level of the writer or RES_LOST_DATA.
 					if (phys_wr_op) begin
 						phys_wr_active  <= 1'b0;
 						phys_wr_clean_l <= (phys_rd_result_c == PHYS_RES_OK) && !phys_wr_lost_c
@@ -1491,28 +1361,14 @@ always @(posedge clkcpu) begin : label2
 				end
 			end
 
-			// MEGA65 (#90): finalize -- the DISK-PACED completion of a physical
-			// read op. Clean captures are released only after their CRC-valid done;
-			// failed captures are drained unseen. Fires on the first clk8m tick
-			// where (a) the controller done has been received and tag-matched,
-			// (b) the read FIFO is empty (clean bytes presented, failed bytes
-			// discarded), and (c) the pace counter has expired again with no
-			// byte presenting this tick, i.e. at least one full byte-time after
-			// the last presentation. That is the real WD1772 shape: busy outlives
-			// the last DRQ by >= 1 byte-time (the image engine's
-			// data_transfer_cnt = N+1 produces the same tail). The 1581 ROM
-			// transfer loops poll BUSY FIRST and DRQ second ($CD17: AND #$03 /
-			// LSR / BCC done), so this tail guarantees the loop cannot exit with
-			// the final byte still unread; the ROM then software-CRC-checks the
-			// 6-byte Read Address reply ($DA63, CCITT preset $B230 over
-			// C,H,R,N,CRC,CRC -> residue 0). Completion depends ONLY on
-			// disk-time-shaped events (done + FIFO level + pace) -- never on the
-			// drive CPU consuming anything and never on a wall-clock watchdog: a
-			// stalled CPU gets LOST DATA (status bit 2), not a wedged WD, and an
-			// error result with partial pushes presents its bytes at pace and
-			// then completes with the error status.
-			// (round 11: a verify completion is a Type-I completion, so it also
-			// honors the minimum Type-I busy time -- see PHYS_T1_MIN_TICKS.)
+			// MEGA65: end of a physical read, at disk pace. It comes on the first clk8m tick at
+			// which (a) the done has arrived with the right tag, (b) the read FIFO is empty (good
+			// bytes presented, the bytes of an error drained unseen) and (c) the pace has run out
+			// again without a presentation in this tick. So BUSY outlives the last DRQ by at least
+			// one byte time, as on the real chip (and in the image path). The 1581 ROM polls BUSY
+			// before DRQ ($CD17) and would otherwise leave the last byte in the register. The end
+			// never depends on the CPU: a CPU that is too slow gets LOST DATA, not a hanging WD1772.
+			// A verify is a Type I command and waits for the minimum BUSY time as well.
 			if (phys_done_latched && !phys_wr_op && phys_byte_empty && phys_pace_cnt == 8'd0
 			    && !phys_present_now
 			    && (!phys_verify || phys_t1_min_cnt == 14'd0)) begin
@@ -1528,9 +1384,8 @@ always @(posedge clkcpu) begin : label2
 					irq_set     <= 1'b1;
 					seek_state  <= 2'd0;
 				end else if (cmd[7:5] == 3'b100 && cmd[4] && !phys_rnf_l && !phys_crc_l) begin
-					// multiple-sector read: advance sector, re-issue next cycle.
-					// Only a CLEAN completion (rnf=0, crc=0) continues the chain;
-					// any error terminates the command through the else below.
+					// multiple-sector read: next sector, new request in the next tick.
+					// Only a clean result goes on, an error ends the command (else below).
 					sector_inc_strobe <= 1'b1;
 					phys_reissue      <= 1'b1;
 				end else begin
@@ -1541,24 +1396,13 @@ always @(posedge clkcpu) begin : label2
 				end
 			end
 
-			// deferred re-issue for a multiple-sector read (sector already
-			// incremented). A reissue is a NEW op: it gets a fresh sequence tag,
-			// and phys_rd_start re-arms the pace counter and clears LOST DATA
-			// and the presented-byte counter.
-			// MEGA65 (#90 round 10 hardening): gate on !cmd_rx. A command strobe
-			// while busy can only be Force Interrupt (every other write is
-			// dropped wholesale in the cpu-register-write block), and its cancel
-			// branch above clears phys_reissue only for FUTURE ticks -- without
-			// this gate the OLD value would still launch a phantom op (req
-			// toggle + seq bump) on the very edge that also toggles the cancel.
-			// NOTE: the FI-at-finalize-tick alignment additionally relies on
-			// cmd_rx spanning TWO consecutive clk8m ticks for FI-while-busy
-			// (the type-4 cmd_rx_i clear requires !busy, which only updates
-			// after the first tick): the finalize can re-arm phys_reissue
-			// AFTER the first FI execution (last-write-wins), the gate blocks
-			// the launch on the intermediate tick, and the SECOND FI execution
-			// clears the re-armed flag. Do not narrow cmd_rx to a single tick
-			// without re-deriving this collision.
+			// The new request of a multiple-sector read (the sector is incremented already), with a
+			// new tag; phys_rd_start re-arms the pace and clears LOST DATA and the byte counter.
+			// CAUTION: the gate !cmd_rx keeps a Force Interrupt (the only command taken while BUSY)
+			// from launching a phantom request on its own tick: its cancel clears phys_reissue only
+			// for the next tick. This needs cmd_rx to last two clk8m ticks for a Force Interrupt
+			// while BUSY: a finalize in the first tick can set phys_reissue again, and the second
+			// tick clears it. Do not shorten cmd_rx to one tick without checking this again.
 			if (phys_reissue && !cmd_rx) begin
 				phys_reissue    <= 1'b0;
 				phys_rd_op      <= 3'b000;    // RDOP_READ_SECTOR
@@ -1572,16 +1416,10 @@ always @(posedge clkcpu) begin : label2
 				phys_rd_start   <= 1'b1;
 			end
 
-			// MEGA65 (#244): finalize a physical WRITE op. Fires on the first clk8m
-			// tick where (a) the tag-matched done has been consumed and (b) the
-			// writer is idle (phys_wr_busy_c = 0: done is defined at the output
-			// stage, the last cell is on the disk), and (c) the minimum busy time
-			// armed at the issue has elapsed. No byte-drain tail and no
-			// presentation: nothing comes back for a write. Status bits 6/4/3/2
-			// come from the flags latched at the done (RNF here, as for reads).
-			// m = 1 Write Sector: a CLEAN completion (RES_OK, no lost) advances the
-			// sector and re-issues with a fresh tag next tick, mirroring the
-			// multi-sector read; any error or LOST DATA terminates the command.
+			// MEGA65: end of a physical write, on the first clk8m tick at which the done has arrived
+			// with the right tag, the writer is idle (the last cell is on the disk) and the minimum
+			// BUSY time is over. Status bits 6, 4, 3 and 2 come from the flags latched at the done.
+			// A clean Write Sector with m = 1 goes on with the next sector, like the read above.
 			if (phys_done_latched && phys_wr_op && !phys_wr_busy_c
 			    && phys_t1_min_cnt == 14'd0) begin
 				phys_done_latched   <= 1'b0;
@@ -1597,9 +1435,7 @@ always @(posedge clkcpu) begin : label2
 				end
 			end
 
-			// MEGA65 (#244): deferred re-issue for a multiple-sector write (sector
-			// already incremented); same !cmd_rx gate as the read reissue above,
-			// for the same Force-Interrupt collision reason.
+			// MEGA65: the new request of a multiple-sector write, with the same !cmd_rx gate as above
 			if (phys_wr_reissue && !cmd_rx) begin
 				phys_wr_reissue  <= 1'b0;
 				phys_t1_min_cnt  <= PHYS_T1_MIN_TICKS;
@@ -1619,10 +1455,8 @@ always @(posedge clkcpu) begin : label2
 		end
 
 		// stop motor if there was no command for 10 index pulses.
-		// MEGA65 (#90 bring-up): this block also counts down the spin-up sequence
-		// (WD status bit 5 for Type-I) and fires the Force-Interrupt-on-index IRQ.
-		// In phys mode the image floppy model never pulses fd_index, which left
-		// motor_spin_up_done and irq_at_index dead -- use the real (synced) index.
+		// MEGA65: this block also counts down the spin-up (status bit 5 of Type I) and fires the
+		// interrupt of a Force Interrupt on index; in physical mode with the index of the mechanism.
 		indexD <= fd_index_eff;
 		if(indexD && !fd_index_eff) begin
 			irq_at_index <= 1'b0;
@@ -1648,13 +1482,13 @@ end
 
 // floppy delivers data at a floppy generated rate (usually 250kbit/s), so the start and stop
 // signals need to be passed forth and back from cpu clock domain to floppy data clock domain
-// MEGA65 (#90): data_transfer_start/done forward-declared above.
+// MEGA65: data_transfer_start and data_transfer_done are declared above.
 
 // ==================================== FIFO ==================================
 
 // 0.5/1 kB buffer used to receive a sector as fast as possible from from the io
 // controller. The internal transfer afterwards then runs at 250000 Bit/s
-// MEGA65 (#90): fifo_cpuptr, s_odd forward-declared above.
+// MEGA65: fifo_cpuptr and s_odd are declared above.
 reg  [9:0] fifo_cpuptr_adj;
 wire [7:0] fifo_q;
 reg  [9:0] fifo_sdptr;
@@ -1673,12 +1507,8 @@ always @(*) begin
 		fifo_cpuptr_adj = fifo_cpuptr[9:0];
 end
 
-// MEGA65 (D81 enable): dual-CLOCK FIFO. Port A (SD/io side) is clocked by clk_sys (the
-// QNICE/vdrives domain): address_a=fifo_sdptr={1'b0,sd_buff_addr} (no core term for the
-// 1581's SECTOR_SIZE_CODE==2), data_a=sd_dout, wren_a=sd_dout_strobe&sd_ack, q_a=sd_din --
-// all vdrives-domain. Port B (drive/cpu side) stays on clkcpu. The dual-port RAM performs
-// the data-path CDC; the SD FSM (label3) is on clk_sys so the whole SD interface matches
-// vdrives. (Was single-clock on clkcpu -> would have meta-stabled the QNICE-domain inputs.)
+// MEGA65: the FIFO has two clocks. Port A (SD card side) runs on clk_sys like vdrives.vhd, port B
+// (drive side) on clkcpu. The dual-port RAM carries the data across the clock domains.
 fdc1772_dpram #(8, 10) fifo
 (
 	.clock_a(clk_sys),
@@ -1696,27 +1526,23 @@ fdc1772_dpram #(8, 10) fifo
 
 // ------------------ SD card control ------------------------
 //
-// MEGA65 (D81 enable, sy2002): the entire SD-request FSM (label3) is re-clocked onto
-// clk_sys (the QNICE/vdrives domain), mirroring sy2002's c1541_track rework. As a result
-// sd_rd, sd_wr, sd_lba, sd_ack and sd_buff_* all live in the SAME clock domain as
-// vdrives.vhd, so vdrives needs no synchronizers and no changes. The clkcpu command FSM
-// (label2) hands off to this clk_sys FSM via:
-//   - request:    label2's 1-cycle sd_card_read/sd_card_write pulses become stable level
-//                 toggles (sd_rd_req_tgl/sd_wr_req_tgl), pulse-synchronized into clk_sys.
-//   - completion: sd_done_tgl is toggled here when a transfer finishes and synchronized
-//                 back to clkcpu (sd_done_tgl_c), where it releases label2's sd_io_idle gate.
-//   - sd_lba:     latched here (clk_sys) from the stable combinational sd_lba_comb.
-// A reset clause (clk_sys-synced floppy_reset) clears a stale sd_rd/sd_wr after an unmount
-// mid-transfer -- the upstream FSM had no reset term, leaving a zombie sd_rd asserted.
+// MEGA65: the SD request state machine (label3) runs on clk_sys, the clock of vdrives.vhd, as in
+// c1541_track.sv. So sd_rd, sd_wr, sd_lba, sd_ack and sd_buff_* are all in the clock domain of
+// vdrives.vhd. The command state machine (label2, clkcpu) hands over like this:
+//   request:  the pulses sd_card_read and sd_card_write become toggles, synchronized into clk_sys
+//   done:     sd_done_tgl goes back to clkcpu and sets sd_io_idle of label2
+//   sd_lba:   latched here from sd_lba_comb
+// The reset term (floppy_reset, synchronized) clears sd_rd and sd_wr after an unmount in the middle
+// of a transfer; the state machine of MiSTer has none and could leave sd_rd set.
 localparam SD_IDLE = 0;
 localparam SD_READ = 1;
 localparam SD_WRITE = 2;
 
 reg [1:0] sd_state = SD_IDLE;
-// MEGA65 (#90): sd_card_write, sd_card_read forward-declared above.
+// MEGA65: sd_card_write and sd_card_read are declared above.
 
-// clkcpu: turn label2's 1-cycle request pulses into stable level toggles, so they can be
-// pulse-synchronized into clk_sys (a plain level-sync would race the short pulse).
+// clkcpu: the request pulses of label2 become toggles, which can cross into clk_sys (a pulse of
+// one cycle could be missed)
 reg sd_rd_req_tgl = 1'b0;
 reg sd_wr_req_tgl = 1'b0;
 always @(posedge clkcpu) begin : label_sdreq
@@ -1730,7 +1556,7 @@ end
 // request toggles + reset synchronized INTO clk_sys; done toggle synchronized BACK to clkcpu
 wire sd_rd_req_s, sd_wr_req_s, floppy_reset_s;
 reg  sd_done_tgl = 1'b0;
-// MEGA65 (#90): sd_done_tgl_c forward-declared above.
+// MEGA65: sd_done_tgl_c is declared above.
 iecdrv_sync sd_rdreq_sync (clk_sys, sd_rd_req_tgl, sd_rd_req_s);
 iecdrv_sync sd_wrreq_sync (clk_sys, sd_wr_req_tgl, sd_wr_req_s);
 iecdrv_sync sd_frst_sync  (clk_sys, floppy_reset,  floppy_reset_s);
@@ -1825,13 +1651,10 @@ always @(posedge clkcpu) begin : label4
 	crc_en <= 0;
 	if(crc_en) crcval <= crc(crcval, data_out);
 
-	// MEGA65 (#90 bring-up): in PHYSICAL mode mirror the WRITTEN value into the
-	// readback register. The real WD1772 has one data register, and the genuine
-	// 1581 ROM startup test requires current-value readback. Image mode must keep
-	// the proven pre-#90 behavior exactly: its legacy engine mirrors data_in,
-	// which is the previous value here because data_in is written on this same
-	// edge. Making the physical fix unconditional in b2bd629 regressed simulated
-	// D81 loading; tb_fdc1772_image locks the image expression to 88c09d2.
+	// MEGA65: in physical mode the data register reads back what was written into it, as on the
+	// real WD1772: the 1581 ROM checks that at power-on. Image mode keeps data_in (the previous
+	// value here, data_in is written on the same edge), on which loading D81 images depends.
+	// tb_fdc1772_image_golden.sv guards that.
 	if (cpu_we && cpu_addr == FDC_REG_DATA) begin
 		data_out <= phys_mode ? cpu_din : data_in;
 		data_in_valid <= 1;
@@ -1843,32 +1666,19 @@ always @(posedge clkcpu) begin : label4
 		data_in_valid <= 0;
 		data_transfer_cnt <= 0;
 		fifo_cpuptr <= 0;
-		wr_first_wait <= 1'b0;      // MEGA65 (C64MEGA65 #248): abandon a pending first-byte wait
+		wr_first_wait <= 1'b0;      // MEGA65: end a pending wait for the first byte
 	end
 
 	drq_set <= 1'b0;
 
-	// MEGA65 (#244): physical write -- DRQ is FIFO room (see phys_wr_drq_ok and the
-	// drq_clr term); false whenever phys_mode=0.
+	// MEGA65: physical write, DRQ is room in the FIFO (phys_wr_drq_ok, drq_clr)
 	if (phys_wr_drq_ok) drq_set <= 1'b1;
 
-	// MEGA65 (#90): physical read -- CRC-GATED, DISK-PACED byte presentation.
-	// Every PHYS_PACE_TICKS clk8m ticks (31.5 us, about one DD MFM byte-time) the head
-	// of the external read FIFO is popped into the data register and DRQ is
-	// raised -- exactly like the real WD1772, which moves a byte from its shift
-	// register into the data register at disk pace no matter what the host does.
-	// The physical controller must first report a clean complete-field result;
-	// until then the FIFO is quarantine and phys_present_now remains false.
-	// If the previous byte is still unconsumed (DRQ high) it is OVERWRITTEN and
-	// the phys LOST DATA flag is set (status bit 2). Presentation never waits
-	// for consumption, so completion (the label2 finalize) is bounded by disk
-	// time alone. The pace counter starts expired at op start (phys_rd_start),
-	// so the first byte presents as soon as it is available; if the FIFO is
-	// empty at an expired tick, the byte presents as soon as it arrives and the
-	// pace re-arms from that actual presentation. phys_byte_data/phys_byte_empty
-	// are native clkcpu (FIFO read side) so no sync is needed; the pop strobe is
-	// one clkcpu wide (clk8m_en is one clkcpu wide). Reuses the same data_out
-	// register + drq_set strobe as the image path (inert with phys_mode=0).
+	// MEGA65: physical read, presentation of the bytes (only after a clean done, see
+	// phys_present_now). Every PHYS_PACE_TICKS (31.5 us) the head of the read FIFO goes into the
+	// data register and DRQ rises. A byte that was not fetched yet is overwritten and LOST DATA is
+	// set. The pace starts expired, so the first byte comes as soon as it is there, and the pace
+	// runs from the last real presentation. The read side of the FIFO is on clkcpu, no sync needed.
 	phys_byte_rd_en <= 1'b0;
 	if (phys_cmd_clear || phys_rd_start) phys_lost_l <= 1'b0;
 	if (phys_rd_start) begin
@@ -1891,26 +1701,13 @@ always @(posedge clkcpu) begin : label4
 			phys_pace_cnt <= phys_pace_cnt - 8'd1;
 	end
 
-	// MEGA65 (#90 review): whenever NO read op is delivering data, pop-and-discard
-	// any bytes still sitting in the external read FIFO -- residue from an aborted
-	// or cancelled operation (Force Interrupt, disk change, core reset while the
-	// 50 MHz controller finished a sector into a stalled FIFO). The controller only
-	// pushes while an operation is in flight (spanned by phys_reading here), so this
-	// can never eat committed clean data. It also discards a completed CRC/RNF error
-	// after its done handler drops phys_reading, and guarantees that every new
-	// operation starts from an empty FIFO instead of delivering a stale-shifted,
-	// CRC-clean-looking stream.
-	// Presentation and drain are mutually exclusive on phys_reading, so they can
-	// never pop in the same cycle. Each drain EPISODE (first drained byte after a
-	// non-draining cycle) toggles phys_dbg_drain_tgl for the diag counters.
-	// MEGA65 (#90 round 10 hardening): the gate deliberately does NOT exclude
-	// the done-latched window. Read ops are protected by !phys_reading until
-	// finalize, so a !phys_done_latched term would only ever have gated the
-	// verify/zero-push done window (phys_reading=0 for their whole life) --
-	// where no legitimate FIFO content can exist, but where a stray byte would
-	// have NO pop path at all (presentation requires phys_reading; finalize
-	// requires empty; no watchdog exists, by design) and would wedge busy
-	// forever. Draining there is safe and removes that wedge class structurally.
+	// MEGA65: while no read presents bytes, the drain pops and discards what is in the read FIFO:
+	// what is left of a cancelled or failed read (Force Interrupt, disk change, reset, CRC error).
+	// The controller pushes only while a read runs, and phys_reading spans that, so the drain never
+	// eats good data, and every request starts with an empty FIFO. Presentation and drain exclude
+	// each other through phys_reading. The drain also runs while a done is latched: a stray byte
+	// after a verify would otherwise have no way out (presentation needs phys_reading, the finalize
+	// an empty FIFO) and BUSY would hang for ever.
 	if (phys_mode && !phys_reading && !phys_byte_empty) begin
 		phys_byte_rd_en <= 1'b1;
 		if (!phys_draining) phys_dbg_drain_tgl <= ~phys_dbg_drain_tgl;
@@ -1919,7 +1716,7 @@ always @(posedge clkcpu) begin : label4
 		phys_draining <= 1'b0;
 
 	if (clk8m_en) data_transfer_done <= 0;
-	if (clk8m_en) data_transfer_abort <= 1'b0;   // MEGA65 (C64MEGA65 #248): same lifetime as data_transfer_done
+	if (clk8m_en) data_transfer_abort <= 1'b0;   // MEGA65: same lifetime as data_transfer_done
 	data_transfer_startD <= data_transfer_start;
 	// received request to read data
 	if(~data_transfer_startD & data_transfer_start) begin
@@ -1936,19 +1733,13 @@ always @(posedge clkcpu) begin : label4
 
 		// write sector asserts drq earlier to fill up the data register in time
 		//
-		// MEGA65 (C64MEGA65 #248): image mode follows the real WD1772 here. The chip
-		// raises DRQ after the ID field and then counts off the gap (22 byte-times at
-		// MFM) before the data field starts; if the CPU has not loaded the data
-		// register by then, the command terminates with LOST DATA and nothing is
-		// written. Upstream started the disk-paced data field at the very next byte
-		// clock (0..32 us after DRQ) and strobed whatever the data register held, so
-		// a drive CPU that was a few microseconds late (the 1581 DOS needs ~37 us
-		// from the command write to its first data write) got its sector shifted by
-		// one byte under a clean status -- the 1581 track-cache write-back then
-		// silently dropped the rest of the track side. The data field now starts
-		// with the byte clock after the data register was loaded (label4 below).
-		// phys_mode keeps the upstream expression (its write path is a separate,
-		// still read-only milestone).
+		// MEGA65: image mode follows the real WD1772 here (MJoergen/C64MEGA65#248). The chip raises
+		// DRQ after the ID field and counts off the gap (22 byte times in MFM); if the CPU has not
+		// loaded the data register by then, the command ends with LOST DATA and nothing is written.
+		// The data field starts with the byte clock after the data register was loaded (below).
+		// MiSTer starts it at the next byte clock and writes whatever the register holds, which
+		// shifts the sectors of the 1581 DOS by one byte (it needs about 37 us for its first byte).
+		// data_transfer_start comes from the image path only; the phys_mode branch keeps the MiSTer code.
 		if(cmd[7:5] == 3'b101) begin
 			drq_set <= !data_in_valid;
 			if (phys_mode) data_transfer_cnt <= SECTOR_SIZE + 1'd1;
@@ -1965,7 +1756,7 @@ always @(posedge clkcpu) begin : label4
 	if(cmd[7:5] == 3'b101 && data_in_strobe) fifo_cpuptr <= fifo_cpuptr + 1'd1;
 
 	if(fd_dclk_en) begin
-		// MEGA65 (C64MEGA65 #248): image-mode write sector, waiting for the first byte
+		// MEGA65: image mode Write Sector waits for the first byte
 		if (wr_first_wait && !cmd_rx) begin
 			if (data_in_valid) begin
 				// data register loaded: the data field starts with the next byte clock
@@ -1981,7 +1772,7 @@ always @(posedge clkcpu) begin : label4
 		end
 		if(data_transfer_cnt != 0) begin
 			if(data_transfer_cnt != 1) begin
-				if (drq) data_lost <= 1'b1;   // MEGA65 (C64MEGA65 #248): sticky, see the cmd_rx clear below
+				if (drq) data_lost <= 1'b1;   // MEGA65: sticky, see the cmd_rx clear below
 				// raise drq, except when the last byte is already taken from the CPU for write
 				if (cmd[7:5] != 3'b101 || data_transfer_cnt != 2) drq_set <= 1'b1;
 
@@ -2017,14 +1808,13 @@ always @(posedge clkcpu) begin : label4
 		end
 	end
 
-	// MEGA65 (C64MEGA65 #248): LOST DATA is a per-command flag on the real chip: cleared
-	// when a Type-I/II/III command is accepted, then STICKY until the next command (it used
-	// to be rewritten on every byte clock, so a slip early in a sector read back clean).
-	// Force Interrupt leaves it untouched, as on the real chip. Placed after the byte-clock
-	// block so that a command accepted in the same cycle starts clean.
+	// MEGA65: LOST DATA belongs to the command, as on the real chip: cleared when a Type I, II or
+	// III command is accepted, then sticky (MiSTer rewrites it at every byte clock, so an early slip
+	// in a sector reads back clean). Force Interrupt leaves it alone. This comes after the byte-clock
+	// block, so that a command accepted in the same cycle starts clean.
 	if (cmd_rx && !cmd_type_4) data_lost <= 1'b0;
 
-	// MEGA65 (C64MEGA65 #248): reset term for the first-byte state (last assignment wins)
+	// MEGA65: reset of the first-byte state (the last assignment wins)
 	if (!floppy_reset) begin
 		wr_first_wait       <= 1'b0;
 		data_transfer_abort <= 1'b0;
@@ -2033,34 +1823,28 @@ always @(posedge clkcpu) begin : label4
 end
 
 // the status byte
-// MEGA65 (#90): in phys_mode the mechanical/result bits come from the physical
-// controller (synced levels + latched op flags). With phys_mode=0 every bit is
-// byte-identical to upstream. WD1772 (MODEL==2) b7 = motor. MEGA65 (#244): for the
-// write commands b6 is the latched write-protect outcome of the op (WP pre-check or
-// RES_WRITE_PROTECTED, always alone) and b2 adds the write op's LOST DATA.
+// MEGA65: in physical mode the bits come from the controller (synchronized levels, latched result
+// flags); with phys_mode = 0 every bit is the one of MiSTer. For the write commands bit 6 is the
+// write protect result of the write (always alone), and bit 2 includes the LOST DATA of the write.
 wire [7:0] status = { (MODEL == 1 || MODEL == 3) ? !floppy_ready : (phys_mode ? phys_motor_on_c : motor_on),
 		      phys_mode ? ( ((cmd[7:5] == 3'b101) || (cmd[7:4] == 4'b1111)) ? phys_wr_wp_l
 		                    : (cmd_type_1 ? phys_wprot_c : 1'b0) )
 		                : ((cmd[7:5] == 3'b101 || cmd[7:4] == 4'b1111 || cmd_type_1) && fd_writeprot), // wrprot (only for write!)
 		      cmd_type_1 ? motor_spin_up_done : ((phys_mode && cmd[7:5] == 3'b100) ? phys_del_l : 1'b0), // data mark / deleted
-		      // seek error / record not found. MEGA65 (#90 delivery v2): in phys
-		      // mode RNF is SUPPRESSED while the CRC bit is set -- the genuine
-		      // 318045-02 DOS job epilogue at $CD3F indexes table $CD5A with
-		      // (status>>3)&$0B, and CRC+RNF together hits a $00 hole = job
-		      // SUCCESS (the DOS would silently ACCEPT the corrupt sector).
-		      // CRC-only maps to job error 5 (DOS 23, retried) as intended.
+		      // seek error / record not found. MEGA65: in physical mode RNF is suppressed while
+		      // the CRC bit is set: the 1581 DOS turns CRC and RNF together into "success"
+		      // (its table at $CD5A), CRC alone into error 23.
 		      phys_mode ? (RNF & ~phys_crc_l) : RNF,
 		      phys_mode ? phys_crc_l : 1'b0,       // crc error (real in phys_mode)
-		      // track0 (Type I) / lost data. In phys mode LOST DATA is the real
-		      // WD1772 flag: a disk-paced presentation overwrote an unconsumed byte.
+		      // track0 (Type I) / lost data. MEGA65: in physical mode a byte was overwritten
+		      // before the CPU fetched it, or a byte of a write came too late.
 		      cmd_type_1 ? (phys_mode ? phys_track0_c : fd_track0)
 		                 : (phys_mode ? (phys_lost_l | phys_wr_lost_l) : data_lost),
 		      cmd_type_1 ? (phys_mode ? ~phys_index_c : ~fd_index) : drq,       // index mark/drq
 		      busy } /* synthesis keep */;
 
-// MEGA65 (#90): track, sector, data_out, step_dir, data_lost, cmd, cmd_rx and the
-// FDC_REG_* localparams are forward-declared at the top. cmd_type_* are wires
-// forward-declared there and driven here.
+// MEGA65: track, sector, data_out, step_dir, data_lost, cmd, cmd_rx, the FDC_REG_* and the
+// cmd_type_* wires are declared at the top.
 assign cmd_type_1 = (cmd[7] == 1'b0);
 assign cmd_type_2 = (cmd[7:6] == 2'b10);
 assign cmd_type_3 = (cmd[7:5] == 3'b111) || (cmd[7:4] == 4'b1100);
@@ -2081,7 +1865,7 @@ always @(*) begin
 end
 
 // cpu register write
-// MEGA65 (#90): cmd_rx forward-declared above.
+// MEGA65: cmd_rx is declared above.
 reg cmd_rx_i;
 
 always @(posedge clkcpu) begin
@@ -2106,11 +1890,8 @@ always @(posedge clkcpu) begin
 		// only react if stb just raised
 		if(cpu_we) begin
 			if(cpu_addr == FDC_REG_CMDSTATUS) begin       // command register
-				// MEGA65 (#90 delivery v2): the real WD1772 IGNORES a command
-				// write while busy unless it is Force Interrupt. In phys mode we
-				// do the same (upstream image behavior is kept as-is): the write
-				// is dropped wholesale -- no cmd reload, no cmd_rx, no register
-				// side effects -- and the busycmd diag toggle marks the event.
+				// MEGA65: in physical mode a command write while BUSY is ignored unless it is
+				// Force Interrupt, as on the real WD1772 (image mode keeps the MiSTer behavior)
 				if (phys_mode && busy && cpu_din[7:4] != 4'b1101) begin
 					phys_dbg_busycmd_tgl <= ~phys_dbg_busycmd_tgl;
 				end else begin
@@ -2155,7 +1936,7 @@ always @(posedge clkcpu) begin
 				// ------------- TYPE IV commands -------------
 				if(cpu_din[7:4] == 4'b1101) begin               // force intrerupt
 				end
-				end // MEGA65 (#90 delivery v2): end of the not-ignored branch
+				end // MEGA65: end of the branch above
 			end
 
 			if(cpu_addr == FDC_REG_TRACK)                    // track register
@@ -2173,17 +1954,16 @@ always @(posedge clkcpu) begin
 		if (track_inc_strobe) track <= track + 1'd1;
 		if (track_dec_strobe) track <= track - 1'd1;
 		if (track_clear_strobe) track <= 8'd0;
-		// MEGA65 (#90): Read Address writes the returned ID track byte (C) into the
-		// sector register, per the WD1772 datasheet.
+		// MEGA65: Read Address writes the track byte C of the ID into the sector register
+		// (WD1772 data sheet)
 		if (phys_set_sector) sector <= phys_c_l;
 	end
 end
 
 endmodule
 
-// MEGA65 (D81 enable): true DUAL-CLOCK dual-port RAM (was a single `clock`). Port A is
-// the SD/io side on clk_sys (QNICE-vdrives domain); port B is the drive/cpu side on clkcpu.
-// Standard CDC structure for the WD1772 sector FIFO; Vivado infers a true-dual-port BRAM.
+// MEGA65: dual-port RAM with two clocks (MiSTer has one): port A on clk_sys, port B on clkcpu.
+// Vivado infers a true dual-port BRAM.
 module fdc1772_dpram #(parameter DATAWIDTH=8, ADDRWIDTH=9)
 (
 	input                   clock_a,

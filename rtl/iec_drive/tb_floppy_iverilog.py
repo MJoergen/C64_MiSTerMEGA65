@@ -2,23 +2,16 @@
 #
 # tb_floppy_iverilog.py
 #
-# Test helper for tb_fdc1772_image_golden.sv (C64MEGA65 issue #244, M2).
-#
-# floppy.v (upstream MiSTer, Till Harbaum) uses several module-level signals
-# and localparams before their declaration (sec_state, SECTOR_STATE_*, rate,
-# step_busy, index_pulse_start, byte_clk_en, ...). Vivado accepts that;
-# iverilog -g2012 rejects it ("declared after use"). This script writes a copy
-# of floppy.v in which every module-level declaration line (reg / wire /
-# localparam) is hoisted, in its original order, directly below the
-# `parameter CLK_EN` line. Nothing else moves and no line is changed: the
-# script asserts that the output is a pure permutation of the input lines and
-# that every declaration is a single line, so the logic simulated is exactly
-# the logic in floppy.v -- the same kind of pure declaration reorder that was
-# applied to fdc1772.v itself for iverilog.
+# Helper of tb_fdc1772_image_golden.sv. floppy.v of MiSTer uses module-level signals and
+# localparams before their declaration (sec_state, rate, step_busy, ...); Vivado accepts that,
+# iverilog does not. This script writes a copy of floppy.v in which every module-level reg, wire
+# and localparam line moves, in its order, right below the line "parameter CLK_EN". Nothing else
+# changes: the script checks that the output is a permutation of the input lines and that every
+# declaration is one line, so the simulated logic is the one of floppy.v.
 #
 # Usage:  python3 -I tb_floppy_iverilog.py floppy.v > floppy_iverilog.v
 #
-# C64MEGA65 project, GPLv3.
+# done by sy2002 in 2026 and licensed under GPL v3
 
 import re
 import sys

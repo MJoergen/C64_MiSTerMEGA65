@@ -1,63 +1,40 @@
 //
 // tb_fdc1772_image_golden.sv
 //
-// Image-mode GOLDEN TRACE for fdc1772.v (C64MEGA65 issue #244, milestone M2).
+// Golden transcript of the image path of fdc1772.v (phys_mode = 0, D81 images through vdrives).
+// Physical mode must not change anything in the image path, so this bench drives a SAVE-like
+// sequence with the idioms of the 1581 ROM through fdc1772, with the real floppy.v (made readable
+// for iverilog by tb_floppy_iverilog.py) and a mock of vdrives.vhd that answers sd_rd and sd_wr like
+// vdrives does (label3 of fdc1772.v). It writes a transcript, and the transcript has to be identical
+// to tb_fdc1772_image_golden.txt, which was recorded with fdc1772.v of submodule commit aa353e1, the
+// image path before physical writes. The transcript has:
+//   * every CPU access to a register with value and clkcpu stamp (identical reads in a row are one
+//     line "first-stamp R<reg> <val> x<count> ..<last-stamp>")
+//   * every sd_rd and sd_wr with its LBA, every ack edge, every edge of DRQ and INTRQ
+//   * the 512 bytes that the mock received for each SD write
 //
-// The physical write milestone adds a phys_mode-gated Write Sector / Write
-// Track branch to fdc1772.v. Image mode (phys_mode = 0: D81 images through
-// vdrives) must stay expression-for-expression the shipped code. This bench
-// proves it by behavior: it drives a SAVE-like register sequence with the
-// genuine 1581 ROM's idioms through fdc1772 in IMAGE mode, with the REAL
-// floppy.v mechanics model (via tb_floppy_iverilog.py, a verified pure
-// declaration reorder for iverilog) and a mock vdrives/SD backend that acks
-// sd_rd/sd_wr exactly like vdrives (fdc1772 label3 protocol), and writes a
-// register-level TRANSCRIPT:
-//   * every CPU register read and write with value and clkcpu cycle stamp
-//     (consecutive identical reads of the same register are coalesced into
-//     one line "first-stamp R<reg> <val> x<count> ..<last-stamp>"),
-//   * every sd_rd / sd_wr request with its LBA and every ack edge,
-//   * every DRQ and INTRQ edge,
-//   * the 512 bytes the backend received for each SD write.
-// The transcript of the pre-change fdc1772.v (submodule commit aa353e1) for
-// the whole sequence below is recorded next to this bench as
-// tb_fdc1772_image_golden.txt; the transcript
-// of the changed fdc1772.v must be BYTE-IDENTICAL (cmp). With -DFDC_WR_PORTS
-// the bench also connects the #244 write ports of the changed fdc1772.v and,
-// with +wrnoise, drives them with pseudo-random levels and strobes the whole
-// time (in a multi-drive core the controller-driven inputs reach every drive
-// un-gated): the transcript must still be identical.
+// Sequence (cylinder 1, side 0; the ROM idioms of $CBF4, $CBEC, $CD17, $C667 and $CD3F, one 6502
+// cycle = 16 clkcpu, clkcpu = 31.25 MHz): mount a D81, Restore, Seek to cylinder 1, Read Address,
+// Write Sector with 512 bytes at DRQ pace, Write Track (in the image path a fake whose BUSY is too
+// short for the $CBF4 poll; the bench bounds the poll and records it), Force Interrupt, Read Sector
+// of the written sector. Then the Type I commands with steps (MJoergen/C64MEGA65#257): Seeks with
+// the rate codes 00, 01 and 11, Step In, Step Out, Step, a Restore over five cylinders, and Force
+// Interrupts in the rate time of a step, followed by another command.
 //
-// Sequence (cylinder 1, side 0; the ROM idioms of $CBF4 / $CBEC / $CD17 /
-// $C667 / $CD3F at one 6502 cycle = 16 clkcpu, clkcpu = 31.25 MHz):
-//   mount (img_mounted pulse, img_size = 819200: D81, 2 sides x 10 x 512),
-//   Restore $08, Seek $18 to cylinder 1, Read Address $C8 (6 bytes),
-//   Write Sector $A8 to sector R+1 with 512 bytes at DRQ pace, status,
-//   Write Track $FA attempt (the image path's fake: BUSY is too short for the
-//   $CBF4 poll -- the bench bounds that poll and records it), Force
-//   Interrupt $D0, Read Sector $88 of the written sector (512 bytes, checked
-//   against the written data).
-// Then the Type I commands with steps (issue #257), each followed by a read
-// of the track register: Seeks of several steps with the rate codes 00, 01
-// and 11 ($18, $19, $1B), Step In $58, Step Out $78, Step $38, the ROM's
-// Step In $48 and Step Out $68, a Restore $08 over five cylinders; a Force
-// Interrupt in the rate time of the second step of a Seek, then a Step In;
-// a Force Interrupt in the rate time of a Step In, then a Step Out; a Force
-// Interrupt in the rate time of the first step of a Seek, then a Read Sector
-// on the cylinder it reached; a Restore back to cylinder 0.
+// With -DFDC_WR_PORTS the write ports of physical mode are connected; +wrnoise then drives them
+// and the shared done channel with pseudo-random levels (in the core the inputs from the
+// controller reach every drive): the transcript must not change.
 //
-// Run (from a scratch directory; ID = this directory):
+// Run (from a scratch folder; ID = this folder):
 //   python3 -I $ID/tb_floppy_iverilog.py $ID/floppy.v > floppy_iverilog.v
-//   iverilog -g2012 -o g_orig.vvp $ID/tb_fdc1772_image_golden.sv fdc1772_orig.v \
-//            floppy_iverilog.v $ID/iecdrv_misc.sv
-//   vvp g_orig.vvp +trace=orig.txt
-//   iverilog -g2012 -DFDC_WR_PORTS -o g_new.vvp $ID/tb_fdc1772_image_golden.sv \
+//   iverilog -g2012 -DFDC_WR_PORTS -o g.vvp $ID/tb_fdc1772_image_golden.sv \
 //            $ID/fdc1772.v floppy_iverilog.v $ID/iecdrv_misc.sv
-//   vvp g_new.vvp +trace=new.txt ; vvp g_new.vvp +trace=noise.txt +wrnoise
-//   cmp $ID/tb_fdc1772_image_golden.txt orig.txt
-//   cmp orig.txt new.txt ; cmp orig.txt noise.txt
-// (fdc1772_orig.v = `git show aa353e1:rtl/iec_drive/fdc1772.v` in the submodule.)
+//   vvp g.vvp +trace=new.txt ; vvp g.vvp +trace=noise.txt +wrnoise
+//   cmp $ID/tb_fdc1772_image_golden.txt new.txt ; cmp new.txt noise.txt
+// Without -DFDC_WR_PORTS the bench also runs with an fdc1772.v that has no write ports
+// (git show aa353e1:rtl/iec_drive/fdc1772.v in the submodule), to record the transcript again.
 //
-// C64MEGA65 project, GPLv3.
+// done by sy2002 in 2026 and licensed under GPL v3
 //
 
 `timescale 1ns/1ps
@@ -151,9 +128,9 @@ module tb_fdc1772_image_golden;
 		.phys_dbg_busycmd_tgl(), .phys_dbg_fin_tgl(), .phys_dbg_pres_cnt()
 	);
 
-	// +wrnoise: pseudo-random activity on every controller-driven input the
-	// image-mode drive must ignore (the #244 write levels and the shared done
-	// channel), from a fixed seed -- the trace must not change
+	// +wrnoise: pseudo-random activity (fixed seed) on every input from the
+	// controller that the drive in image mode has to ignore (the write levels
+	// and the shared done channel); the trace must not change
 	reg     noise_on = 0;
 	integer seed = 32'h1581_0244;
 	always @(posedge clk_sys) if (noise_on) begin
@@ -412,10 +389,9 @@ module tb_fdc1772_image_golden;
 		for (i = 0; i < 819200; i = i + 1) img[i] = (i * 5 + (i >> 9)) & 8'hFF;
 		for (i = 0; i < 512; i = i + 1) wbuf[i] = (i * 11 + 7) ^ (i >> 4);
 
-		// FPGA power-up-to-0 for timers/state the RTL reset clauses do not clear
-		// (iverilog starts regs at X; hardware configures them to 0). Pure sim
-		// init, identical for every fdc1772.v version under test. floppy.rate is
-		// started at full speed: the 1581 motor has been spinning (PA2 on).
+		// timers and state that no reset clears are 0 after the configuration
+		// of the FPGA but X in iverilog. floppy.rate starts at full speed: the
+		// motor of the 1581 is running (PA2 on).
 		dut.delay_cnt = 0; dut.step_rate_cnt = 0; dut.step_pulse_cnt = 0;
 		dut.motor_spin_up_sequence = 0; dut.motor_timeout_index = 0; dut.data_lost = 0;
 		dut.fdd[0].floppy.index_pulse_cnt = 0;  dut.fdd[0].floppy.index = 0;
@@ -475,7 +451,7 @@ module tb_fdc1772_image_golden;
 		for (i = 0; i < 512; i = i + 1) if (rbuf[i] !== wbuf[i]) bad = bad + 1;
 		$display("info: Read Sector got %0d bytes, %0d mismatching the written data, status=%02x", rcnt, bad, st);
 
-		// Type I commands with steps (issue #257). Each command is followed by
+		// Type I commands with steps (MJoergen/C64MEGA65#257). Each command is followed by
 		// a read of the track register; the transcript records the busy polls,
 		// so the time of every step train is in it.
 		// Seeks of several steps with three rate codes (00 6 ms, 01 12 ms, 11 3 ms)

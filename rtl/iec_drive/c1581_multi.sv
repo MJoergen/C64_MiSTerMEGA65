@@ -5,6 +5,9 @@
 //
 // Input clock/ce 16MHz
 //
+// MEGA65 changes by sy2002 and MJoergen in 2021 - 2026: the writable DOS ROM for a custom DOS
+// (JiffyDOS), and physical mode: drive 8 or drive 9 works with the internal floppy drive
+//
 //-------------------------------------------------------------------------------
 
 
@@ -57,16 +60,12 @@ module c1581_multi #(parameter PARPORT=1,DUALROM=1,DRIVES=2)
 	input         rom_std,
 
 	// ---------------------------------------------------------------------
-	// MEGA65 physical internal 1581 (issues #90 and #93): per-drive phys ABI,
-	// threaded from iec_drive down to c1581_drv/fdc1772. There is ONE physical
-	// mechanism and ONE shared phys_* bundle: the drive whose phys_mode bit is
-	// set drives it (at most one bit may be set in steady state -- the caller
-	// additionally forces the vector through an all-zero gap on every change,
-	// see main.vhd). The controller-driven inputs go to ALL drives un-gated;
-	// each fdc1772 ignores them while its own phys_mode is 0. The toggle
-	// outputs are re-encoded so a select change never jumps their level (see
-	// the CAUTION block at the collectors below). phys_mode=0 everywhere
-	// keeps the image path byte-identical.
+	// MEGA65: physical mode (MJoergen/C64MEGA65#90). There is one mechanism
+	// and one bundle of phys_* signals: the drive whose phys_mode bit is set
+	// owns it. At most one bit is set, and main.vhd puts an all-zero gap
+	// between two settings. The inputs from the controller go to all drives;
+	// each fdc1772.v ignores them while its phys_mode is 0. The toggle outputs
+	// are re-encoded, see the CAUTION below.
 	// ---------------------------------------------------------------------
 	input   [N:0] phys_mode,
 
@@ -81,13 +80,13 @@ module c1581_multi #(parameter PARPORT=1,DUALROM=1,DRIVES=2)
 	output        phys_rd_side,
 	output  [7:0] phys_rd_sector,
 	output        phys_rd_cancel_tgl,
-	output  [1:0] phys_rd_seq,       // op sequence tag (quasi-static before rd_req_tgl)
+	output  [1:0] phys_rd_seq,       // sequence tag of the request
 	output        phys_byte_ovf,
 	output        phys_byte_rd_en,
 
 	input         phys_step_ack_tgl,
 	input         phys_rd_done_tgl,
-	input   [1:0] phys_rd_done_seq,  // seq of the op being completed (quasi-static before rd_done_tgl)
+	input   [1:0] phys_rd_done_seq,  // tag of the request that the done belongs to
 	input   [4:0] phys_rd_result,
 	input         phys_rd_crc_err,
 	input         phys_rd_rnf,
@@ -106,10 +105,9 @@ module c1581_multi #(parameter PARPORT=1,DUALROM=1,DRIVES=2)
 	input         phys_motor_on,
 	input         phys_head_settled,
 
-	// MEGA65 (#244): physical write path of the drive in phys mode (fdc1772
-	// write ports). Inputs go to all drives un-gated like the read-path inputs.
-	output        phys_wr_deleted,   // quasi-static with phys_rd_req_tgl
-	output        phys_wr_precomp,   // quasi-static with phys_rd_req_tgl
+	// MEGA65: write path (MJoergen/C64MEGA65#244), the inputs go to all drives like above
+	output        phys_wr_deleted,   // with the request
+	output        phys_wr_precomp,   // with the request
 	output        phys_wr_byte_wr,   // write-FIFO push strobe (one clk)
 	output  [7:0] phys_wr_byte_data,
 	input         phys_wr_fifo_full,
@@ -118,15 +116,14 @@ module c1581_multi #(parameter PARPORT=1,DUALROM=1,DRIVES=2)
 	input         phys_wr_lost,
 	input         phys_wr_busy,
 
-	// fdc1772 diagnostic event toggles + per-op presented-byte count (drive
-	// clock; 2-FF-synced and counted in the QNICE diag device upstream)
+	// events for the diagnostic device (physical_1581_diag.vhd)
 	output        phys_dbg_lost_tgl,
 	output        phys_dbg_drain_tgl,
 	output        phys_dbg_staledone_tgl,
 	output        phys_dbg_busycmd_tgl,
 	output        phys_dbg_fin_tgl,
 	output [10:0] phys_dbg_pres_cnt,
-	output        phys_dbg_wr_fin_tgl,   // #244 write diagnostics (toggles)
+	output        phys_dbg_wr_fin_tgl,
 	output        phys_dbg_wr_wp_tgl,
 	output        phys_dbg_wr_drop_tgl
 );
@@ -169,15 +166,12 @@ end
 reg  [14:0] mem_a;
 wire [7:0] rom_do;
 wire [7:0] romstd_do;
-wire [7:0] qnice_rom_do;       // MEGA65: readback of the writable (custom DOS) slot -> rom_data_o
+wire [7:0] qnice_rom_do;       // MEGA65: QNICE reads the writable (custom DOS) ROM back
 generate
 	if(PARPORT || DUALROM) begin
-		// MEGA65 (sy2002/D81 enable): the original `iecdrv_mem #(8,15,"./c1581_rom.mif") rom`
-		// was a Quartus-only elaboration error (3 positional params to the 2-param Vivado
-		// iecdrv_mem, posedge-A, .mif). Mirror the romstd instance below: a Vivado-compatible
-		// iecdrv_mem_rom on the QNICE falling edge. INITFILE preloads the writable slot with
-		// the STANDARD 1581 DOS (upstream semantics) so a missing jd-c1581.bin degrades to
-		// stock 1581 instead of a dead drive. q_a feeds the QNICE readback (rom_data_o).
+		// MEGA65: the writable ROM is an iecdrv_mem_rom on the falling edge of the QNICE clock,
+		// like romstd below (Vivado cannot elaborate the iecdrv_mem instance of MiSTer). It starts
+		// with the standard 1581 DOS, so the drive also works without jd-c1581.bin.
 		iecdrv_mem_rom #(
 		   .DATAWIDTH(8),
 		   .ADDRWIDTH(15),
@@ -254,33 +248,23 @@ wire [N:0] act_led_drv, pwr_led_drv;
 assign     act_led = act_led_drv & ~reset_drv;
 assign     pwr_led = pwr_led_drv & ~reset_drv;
 
-// MEGA65 (#90/#93): collect each generated drive's phys outputs; the module-
-// level phys_* bundle exposes the ONE drive selected by phys_mode (onehot; the
-// all-zero case selects drive 0, whose bundle is inert then because its own
-// phys_mode input is 0).
+// MEGA65: the phys_* bundle shows the drive whose phys_mode bit is set (phys_sel; with no bit set
+// drive 0, whose phys_mode is 0 then). These wires are declared above the generate block on
+// purpose, see the CAUTION about Vivado in fdc1772.v.
 //
-// CAUTION -- toggle-handshake signals must never jump on a select change: the
-// per-drive request toggles (step/read/cancel and the five debug events) are
-// parity-persistent by design (fdc1772 deliberately never resets them: a
-// reset "would inject a phantom edge into the controller"), so two drives
-// generally park at DIFFERENT levels. A plain mux would therefore make the
-// 50 MHz physical_1581_controller see a level jump -- i.e. a phantom step or
-// read request -- the moment the internal drive moves from drive 8 to 9 or
-// back. Instead, every toggle output below is RE-ENCODED: a per-drive
-// previous-level tracker (always up to date for all drives) flips a fresh
-// output register only on a REAL event of the drive that is in phys mode.
-// Select changes then never change any output level by construction.
-// The level/data outputs (active, motor, side, op/track/sector/seq, ovf,
-// byte_rd_en) stay plainly muxed: they are levels or quasi-static data that
-// are only interpreted while the controller is enabled, and main.vhd forces
-// the phys_mode vector through an all-zero gap on every change, so the
-// select never moves while any of them is live.
+// CAUTION: a toggle must never jump when phys_sel changes. fdc1772.v never resets its toggles, so
+// two drives usually keep them at different levels, and a plain mux would show the controller a
+// phantom step or request when the internal drive moves between drive 8 and 9. So every toggle
+// output is re-encoded: the output register flips only on a real event of the drive in physical
+// mode, and the *_prev trackers follow all drives all the time. The levels and the data (active,
+// motor, side, op, track, sector, seq, ovf, byte_rd_en) are plainly muxed: the controller looks at
+// them only while it is enabled, and the all-zero gap of main.vhd keeps phys_sel from moving then.
 wire [N:0] phys_active_d, phys_cia_motor_on_d, phys_cia_side_d;
 wire [N:0] phys_step_req_tgl_d, phys_step_outward_d, phys_rd_req_tgl_d;
 wire [N:0] phys_rd_side_d, phys_rd_cancel_tgl_d, phys_byte_ovf_d, phys_byte_rd_en_d;
 wire [N:0] phys_dbg_lost_tgl_d, phys_dbg_drain_tgl_d, phys_dbg_staledone_tgl_d;
 wire [N:0] phys_dbg_busycmd_tgl_d, phys_dbg_fin_tgl_d;
-// MEGA65 (#244): write-path collectors (declared before the generate block)
+// write path
 wire [N:0] phys_wr_deleted_d, phys_wr_precomp_d, phys_wr_byte_wr_d;
 wire [N:0] phys_dbg_wr_fin_tgl_d, phys_dbg_wr_wp_tgl_d, phys_dbg_wr_drop_tgl_d;
 wire [7:0] phys_wr_byte_data_d[NDR];
@@ -296,10 +280,8 @@ always_comb begin
 	for(int k=1; k<NDR; k=k+1) if(phys_mode[k]) phys_sel = k;
 end
 
-// phantom-free toggle re-encoders (see the CAUTION block above). The
-// initializers match fdc1772's zeroed toggles: in hardware the bitstream
-// zeroes them anyway, but without them 4-state simulation would lock the
-// out registers at X (they are only ever inverted).
+// the toggle re-encoders (see the CAUTION above). The initial values matter for simulation only:
+// the registers are only ever inverted and would stay X.
 reg [N:0] p_step_req_prev = '0, p_rd_req_prev = '0, p_rd_cancel_prev = '0;
 reg [N:0] p_dbg_lost_prev = '0, p_dbg_drain_prev = '0, p_dbg_staledone_prev = '0;
 reg [N:0] p_dbg_busycmd_prev = '0, p_dbg_fin_prev = '0;
@@ -355,11 +337,9 @@ assign phys_dbg_staledone_tgl = p_dbg_staledone_out;
 assign phys_dbg_busycmd_tgl   = p_dbg_busycmd_out;
 assign phys_dbg_fin_tgl       = p_dbg_fin_out;
 assign phys_dbg_pres_cnt      = phys_dbg_pres_cnt_d[phys_sel];
-// MEGA65 (#244): the write-path payload and data are levels/quasi-static and are
-// plainly muxed like phys_rd_op; the push strobe is muxed like phys_byte_rd_en
-// and additionally qualified with the selected drive's phys_mode bit (fdc1772
-// never pushes without phys_mode, so this is a belt for the all-zero gap). The
-// diagnostic toggles are re-encoded above like the read-path toggles.
+// MEGA65: write path. Flags and data are muxed like phys_rd_op, the push strobe like
+// phys_byte_rd_en, and it also needs the phys_mode bit of the selected drive (for the all-zero
+// gap; fdc1772.v never pushes without phys_mode anyway). The toggles are re-encoded above.
 assign phys_wr_deleted        = phys_wr_deleted_d[phys_sel];
 assign phys_wr_precomp        = phys_wr_precomp_d[phys_sel];
 assign phys_wr_byte_wr        = phys_wr_byte_wr_d[phys_sel] & phys_mode[phys_sel];
@@ -416,13 +396,9 @@ generate
 			.sd_buff_din(sd_buff_din[i]),
 			.sd_buff_wr(sd_buff_wr),
 
-			// MEGA65 (#90/#93): physical 1581 ABI. The drive whose phys_mode bit is
-			// set is the internal drive; its outputs are selected by the phys_sel
-			// mux / toggle re-encoders above. The shared controller-driven inputs
-			// go to ALL drives UN-GATED (as the pre-#93 single-drive design did
-			// for drive 0): fdc1772 ignores them while its own phys_mode input is
-			// 0, and gating them here would make the observed toggle LEVELS jump
-			// when a drive enters or leaves phys mode -- a phantom edge.
+			// MEGA65: physical mode. The inputs from the controller go to all drives without a
+			// gate: fdc1772.v ignores them while its phys_mode is 0, and a gate here would make
+			// the toggles jump when a drive enters or leaves physical mode (a phantom event).
 			.phys_mode        ( phys_mode[i] ),
 			.phys_active      ( phys_active_d[i]      ),
 			.phys_cia_motor_on( phys_cia_motor_on_d[i]),
@@ -458,7 +434,7 @@ generate
 			.phys_change      ( phys_change ),
 			.phys_motor_on    ( phys_motor_on ),
 			.phys_head_settled( phys_head_settled ),
-			// MEGA65 (#244): physical write path
+			// write path
 			.phys_wr_deleted   ( phys_wr_deleted_d[i]   ),
 			.phys_wr_precomp   ( phys_wr_precomp_d[i]   ),
 			.phys_wr_byte_wr   ( phys_wr_byte_wr_d[i]   ),

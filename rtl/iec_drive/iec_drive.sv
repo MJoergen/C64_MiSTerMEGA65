@@ -3,6 +3,9 @@
 // C1541/C1581 selector
 // (C) 2021 Alexey Melnikov
 //
+// MEGA65 changes by sy2002 and MJoergen in 2021 - 2026: D81 images, custom DOS ROMs, the power
+// LED of the 1581, and physical mode (the internal floppy drive of the MEGA65 as a 1581)
+//
 //-------------------------------------------------------------------------------
  
 module iec_drive #(parameter PARPORT=1,DUALROM=1,DRIVES=2)
@@ -23,21 +26,17 @@ module iec_drive #(parameter PARPORT=1,DUALROM=1,DRIVES=2)
 	// 10 - 1581 (D81)
 	input   [1:0] img_type,
 
-	// MEGA65 physical internal 1581 (issues #90 and #93): per-drive mode select.
-	// Bit i set = drive i is backed by the real internal 3.5" drive: its 1581
-	// engine is forced active, its 1541 engine is held in reset and its image
-	// DMA (sd_rd/sd_wr) is masked off. There is only ONE physical mechanism, so
-	// at most one bit may be set at a time (the caller enforces this); the
-	// shared phys_* bundle below is driven by that drive (see c1581_multi).
+	// MEGA65: physical mode, one bit per drive (MJoergen/C64MEGA65#90). A set bit runs the 1581
+	// engine of the drive without an image, holds its 1541 engine in reset and masks its sd_rd and
+	// sd_wr. There is one mechanism, so at most one bit may be set (main.vhd takes care of that).
 	input   [N:0] physical_mode,
 
 	output  [N:0] led,
 
-	// MEGA65 (C64MEGA65 #257): the power LED of the 1581 engines (CIA PA5), one bit
-	// per drive; 0 for a drive that runs the 1541 engine. The 1581 DOS blinks this LED
-	// while an error is pending (ROM $CE1F: it toggles PA5 every 100 ms) and leaves it
-	// wherever the last toggle put it, so the level alone means nothing: the caller
-	// detects the blinking. Kept apart from "led", which is the activity of the drive.
+	// MEGA65: the power LED of the 1581 engines (CIA PA5), one bit per drive, 0 for a 1541
+	// (MJoergen/C64MEGA65#257). The 1581 DOS blinks it every 100 ms while an error is pending
+	// (ROM $CE11) and leaves it as it is afterwards, so only the blinking means something.
+	// The caller detects it. "led" is the activity LED.
 	output  [N:0] pwr_led,
 
 	input         iec_atn_i,
@@ -72,12 +71,11 @@ module iec_drive #(parameter PARPORT=1,DUALROM=1,DRIVES=2)
 	input         rom_std_i,
 
 	// ---------------------------------------------------------------------
-	// MEGA65 physical internal 1581 (issue #90): drive-0 flat toggle/level ABI
-	// to the VHDL physical_1581_controller (50 MHz, instantiated in main.vhd).
-	// Threaded straight through c1581_multi -> drive-0 c1581_drv -> fdc1772.
-	// Inert unless physical_mode=1. main.vhd connects these ports.
+	// MEGA65: physical mode, the signals between the 1581 whose physical_mode
+	// bit is set (c1581_multi.sv selects it) and physical_1581_controller.vhd
+	// in main.vhd. fdc1772.v explains them.
 	// ---------------------------------------------------------------------
-	// phys OUTPUTS (fdc1772 -> controller)
+	// to the controller
 	output        phys_active,
 	output        phys_cia_motor_on,
 	output        phys_cia_side,
@@ -89,14 +87,14 @@ module iec_drive #(parameter PARPORT=1,DUALROM=1,DRIVES=2)
 	output        phys_rd_side,
 	output  [7:0] phys_rd_sector,
 	output        phys_rd_cancel_tgl,
-	output  [1:0] phys_rd_seq,       // op sequence tag (quasi-static before rd_req_tgl)
+	output  [1:0] phys_rd_seq,       // sequence tag of the request
 	output        phys_byte_ovf,
 	output        phys_byte_rd_en,
 
-	// phys INPUTS (controller -> fdc1772)
+	// from the controller
 	input         phys_step_ack_tgl,
 	input         phys_rd_done_tgl,
-	input   [1:0] phys_rd_done_seq,  // seq of the op being completed (quasi-static before rd_done_tgl)
+	input   [1:0] phys_rd_done_seq,  // tag of the request that the done belongs to
 	input   [4:0] phys_rd_result,
 	input         phys_rd_crc_err,
 	input         phys_rd_rnf,
@@ -115,13 +113,11 @@ module iec_drive #(parameter PARPORT=1,DUALROM=1,DRIVES=2)
 	input         phys_motor_on,
 	input         phys_head_settled,
 
-	// MEGA65 (#244): physical write path (Write Sector / Write Track). The
-	// request rides on phys_rd_req_tgl/phys_rd_op (100 / 101). phys_wr_byte_*
-	// is the write side of the external write FIFO and runs on this module's
-	// clk (the drive clock), as do phys_wr_fifo_full/level (no sync).
-	// phys_wr_feed/lost/busy are 50 MHz levels, 2-FF synced inside fdc1772.
-	output        phys_wr_deleted,   // quasi-static with phys_rd_req_tgl: DAM F8
-	output        phys_wr_precomp,   // quasi-static with phys_rd_req_tgl: precomp on
+	// MEGA65: write path (MJoergen/C64MEGA65#244). A write is a request on phys_rd_req_tgl with
+	// phys_rd_op 100 or 101. phys_wr_byte_* and phys_wr_fifo_full/level are the write side of the
+	// write FIFO on clk; feed, lost and busy are 50 MHz levels that fdc1772.v synchronizes.
+	output        phys_wr_deleted,   // with the request: data mark F8
+	output        phys_wr_precomp,   // with the request: precompensation on
 	output        phys_wr_byte_wr,   // write-FIFO push strobe (one clk)
 	output  [7:0] phys_wr_byte_data,
 	input         phys_wr_fifo_full,
@@ -130,26 +126,23 @@ module iec_drive #(parameter PARPORT=1,DUALROM=1,DRIVES=2)
 	input         phys_wr_lost,
 	input         phys_wr_busy,
 
-	// fdc1772 diagnostic event toggles + per-op presented-byte count (drive
-	// clock; main.vhd 2-FF-syncs the toggles into the 50 MHz diag domain,
-	// pres_cnt crosses unsynced as a quasi-static bus captured on the fin edge)
+	// events for the diagnostic device. main.vhd synchronizes the toggles; pres_cnt is
+	// stable from the fin toggle on and is taken without a synchronizer.
 	output        phys_dbg_lost_tgl,
 	output        phys_dbg_drain_tgl,
 	output        phys_dbg_staledone_tgl,
 	output        phys_dbg_busycmd_tgl,
 	output        phys_dbg_fin_tgl,
 	output [10:0] phys_dbg_pres_cnt,
-	output        phys_dbg_wr_fin_tgl,   // #244: a physical write op finalized
-	output        phys_dbg_wr_wp_tgl,    // #244: a write refused by the WP pre-check
-	output        phys_dbg_wr_drop_tgl   // #244: a data-register write was dropped
+	output        phys_dbg_wr_fin_tgl,   // a physical write finished
+	output        phys_dbg_wr_wp_tgl,    // a write was refused, the disk is protected
+	output        phys_dbg_wr_drop_tgl   // a write to the data register was dropped
 );
 
 localparam NDR = (DRIVES < 1) ? 1 : (DRIVES > 4) ? 4 : DRIVES;
 localparam N   = NDR - 1;
 
-// MEGA65 (#90/#93): per-drive physical-mode vector (at most one bit set, see
-// the port comment). Each bit affects only its drive's engine-select and
-// sd_rd/sd_wr gating.
+// MEGA65: physical mode, one bit per drive (see the port)
 wire [N:0] phys_mode_vec = physical_mode;
 
 reg [N:0] dtype[2];
@@ -168,37 +161,23 @@ wire  [7:0] c1581_sd_buff_dout[NDR];
 wire [31:0] c1581_sd_lba[NDR];
 wire  [N:0] c1581_sd_rd, c1581_sd_wr;
 
-// MEGA65 (D81 enable, sy2002): re-homed from clk_sys to clk. Upstream MiSTer sources
-// img_mounted/img_size/img_type from hps_io on clk_sys, so latching on posedge clk_sys was
-// same-domain. In the M2M port these three come from vdrives, which resynchronizes them into
-// the CORE clock domain (clk = clk_main_i). Sampling them on the QNICE clock (clk_sys) was an
-// unsynchronized CDC: D64 survived it only because dtype powers up to 0 (= 1541), but a D81
-// (img_type=10) needs this latch to actually capture a non-zero value across the boundary.
-// Latch in the signals own domain instead. dtype is quasi-static (changes only on a mount or
-// unmount strobe), so its use as the clk_sys-domain sd_lba/sd_rd mux select stays safe.
-//
-// MEGA65 (#88/#93): an unmount strobe (img_mounted with img_size = 0, sent by the Shell when
-// the user unmounts and by vdrives after a reset-driven unmount) returns the drive to 00 =
-// 1541, the power-up value. Upstream only latched on mounts, so dtype kept the last mounted
-// type: with "Disk Image: Always" (the drive keeps running while unmounted) a drive that once
-// had a D81 mounted stayed an empty 1581 after the unmount, and programs that upload code into
-// the 1541 (the 4k intro "Boo" by Reflex, issue #88) found no 1541 until a D64 was mounted
-// again. The 1581 engine is live only while a D81 is mounted or in physical mode. The latch
-// stays level-sensitive: the strobe is held for many clk cycles while img_size/img_type
-// arrive through separate synchronizers, so the last strobe cycle wins with settled values.
+// MEGA65: dtype is latched on clk, not on clk_sys as in MiSTer: in our port img_mounted, img_size
+// and img_type come from vdrives.vhd in the core clock domain. dtype changes only with a mount or an
+// unmount, so it is a safe select for the sd_* mux on clk_sys.
+// An unmount (img_size = 0) makes the drive a 1541 again, the power-on value. Otherwise, with "Disk
+// Image: Always", a drive that once had a D81 would stay an empty 1581, and a program that uploads
+// code into a 1541 would not find one (MJoergen/C64MEGA65#88). The latch is level sensitive: the
+// strobe lasts many cycles, and in its last cycle img_size and img_type have settled.
 always @(posedge clk) for(int i=0; i<NDR; i=i+1) if(img_mounted[i]) {dtype[1][i],dtype[0][i]} <= (|img_size) ? img_type : 2'b00;
 
-assign led          = c1581_led      | c1541_led;     // MEGA65 (D81): 1581 engine enabled
+assign led          = c1581_led      | c1541_led;     // MEGA65: the 1581 engine is used
 assign iec_data_o   = c1581_iec_data & c1541_iec_data;
 assign iec_clk_o    = c1581_iec_clk  & c1541_iec_clk;
 assign par_stb_o    = c1581_stb_o    & c1541_stb_o;
 assign par_data_o   = c1581_par_o    & c1541_par_o;
 
-// MEGA65 (D81): ROM readback mux. c1541 custom-DOS ROM when rom_addr_i[15]=0, c1581 when
-// =1. The ROM slots are FALLING_A (QNICE writes/reads on the falling edge of clk_sys), so
-// the select bit is captured on the SAME falling edge to stay aligned with the q_a read
-// data. (Readback only -- the auto-loader never reads ROMs back; this is forward-proofing
-// for any future verify-after-write of the 1581 JiffyDOS image.)
+// MEGA65: QNICE can read the custom DOS ROMs back: the 1541 ROM with rom_addr_i[15] = 0, the 1581
+// ROM with 1. The ROMs answer on the falling edge of clk_sys, so the select is taken on that edge.
 wire [7:0] c1541_rom_data_o, c1581_rom_data_o;
 reg        rom_sel_d;
 always @(negedge clk_sys) rom_sel_d <= rom_addr_i[15];
@@ -207,9 +186,8 @@ assign rom_data_o = rom_sel_d ? c1581_rom_data_o : c1541_rom_data_o;
 always_comb for(int i=0; i<NDR; i=i+1) begin
 	sd_buff_din[i] = (dtype[1][i] ? c1581_sd_buff_dout[i] : c1541_sd_buff_dout[i] );
 	sd_lba[i]      = (dtype[1][i] ? c1581_sd_lba[i] << 1  : c1541_sd_lba[i]       );
-	// MEGA65 (#90): in physical mode the internal drive is backed by the real
-	// disk, so mask its image DMA off. sd_lba/sd_blk_cnt/sd_buff_din are left as
-	// is -- harmless while sd_rd=sd_wr=0 (vdrives only acts on rd|wr).
+	// MEGA65: in physical mode the drive has no image: mask sd_rd and sd_wr (vdrives.vhd acts
+	// only on them)
 	sd_rd[i]       = phys_mode_vec[i] ? 1'b0 : (dtype[1][i] ? c1581_sd_rd[i] : c1541_sd_rd[i]);
 	sd_wr[i]       = phys_mode_vec[i] ? 1'b0 : (dtype[1][i] ? c1581_sd_wr[i] : c1541_sd_wr[i]);
 	sd_blk_cnt[i]  = (dtype[1][i] ? 6'd1                  : c1541_sd_blk_cnt[i]   );
@@ -218,8 +196,7 @@ end
 c1541_multi #(.PARPORT(PARPORT), .DUALROM(DUALROM), .DRIVES(DRIVES)) c1541
 (
 	.clk(clk),
-	// MEGA65 (#90): also hold the 1541 engine in reset in physical mode -- only
-	// one engine may own the AND-wired IEC bus, and physical mode is 1581-only.
+	// MEGA65: physical mode holds the 1541 engine in reset, too (one engine on the IEC bus)
 	.reset(reset | dtype[1] | phys_mode_vec),
 	.ce(ce),
 
@@ -263,19 +240,14 @@ c1541_multi #(.PARPORT(PARPORT), .DUALROM(DUALROM), .DRIVES(DRIVES)) c1541
 );
 
 
-// MEGA65 (D81 enable, sy2002): the 1581 engine is now active. Reset is released only while
-// the drive has a D81 mounted (dtype[1]=1); a D64 or no image at all holds it in reset so only
-// one engine drives the IEC bus at a time (AND-wired, safe by construction -- a reset drive
-// contributes '1').
-// The stale signal names in the original commented block (rom_addr/rom_data/rom_wr/rom_std)
-// are corrected to the actual _i-suffixed ports; bit15 of rom_addr_i selects the 1581 ROM
-// window. iec_fclk_o is intentionally left unconnected (C64 has no fast serial).
+// MEGA65: the 1581 engine runs only while the drive has a D81 or is in physical mode. Otherwise it
+// is held in reset, so that only one engine drives the IEC bus (a drive in reset puts '1' on the
+// AND-wired lines). Bit 15 of rom_addr_i selects the 1581 ROM. iec_fclk_o stays open: the C64 has
+// no fast serial line.
 c1581_multi #(.PARPORT(PARPORT), .DUALROM(DUALROM), .DRIVES(DRIVES)) c1581
 (
 	.clk(clk),
-	// MEGA65 (#90): release the 1581 engine when a D81 is mounted (dtype[1]=1)
-	// OR when physical mode is selected -- physical mode has no D81 image but
-	// must still run the 1581 engine (backed by the real internal drive).
+	// MEGA65: runs with a D81 or in physical mode
 	.reset(reset | ~(dtype[1] | phys_mode_vec)),
 	.ce(ce),
 
@@ -316,8 +288,7 @@ c1581_multi #(.PARPORT(PARPORT), .DUALROM(DUALROM), .DRIVES(DRIVES)) c1581
 	.sd_buff_din(c1581_sd_buff_dout),
 	.sd_buff_wr(sd_buff_wr),
 
-	// MEGA65 (#90/#93): physical internal 1581 ABI, threaded to the one drive
-	// whose phys_mode bit is set (onehot mux inside c1581_multi).
+	// MEGA65: physical mode, c1581_multi.sv connects the drive whose bit is set
 	.phys_mode(phys_mode_vec),
 	.phys_active(phys_active),
 	.phys_cia_motor_on(phys_cia_motor_on),

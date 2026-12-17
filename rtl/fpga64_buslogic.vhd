@@ -47,39 +47,26 @@
 --
 -- Fix GitHub issue https://github.com/MJoergen/C64MEGA65/issues/176
 --
--- In Ultimax mode, there is an unmapped memory region $1000-$7FFF and 
--- $C000-$CFFF that some cartridges such as the IDE64 utilize. Together
+-- In Ultimax mode, there are unmapped memory regions $1000-$7FFF and
+-- $A000-$CFFF that some cartridges such as the IDE64 use. Together
 -- with changes in fpga64_sid_iec.vhd tagged with 06/29/25, we are now
 -- ensuring that the RAM chip enable is not true in this situation and
 -- that cs_romH is not activated.
 -- -----------------------------------------------------------------------
 
 -- -----------------------------------------------------------------------
--- sy2002 6/7/26
+-- sy2002 6/7/26 and 11/5/26
 --
--- Implemented turbo-mode protections for hardware cartridges
--- as described here:
---
--- https://github.com/MJoergen/C64MEGA65/issues/87#issuecomment-4643004168
---
--- See the comment at the cs_turbo_eligible_o formula below for details
--- -----------------------------------------------------------------------
-
--- -----------------------------------------------------------------------
--- sy2002 11/5/26
---
--- Clean-cycle rule for hardware cartridges in turbo mode
+-- Turbo mode with hardware cartridges
 -- (https://github.com/MJoergen/C64MEGA65/issues/87):
 --
--- 1. In hardware-cartridge mode, cs_romL and cs_romH of CPU accesses are
---    gated with io_enable, like cs_ioE and cs_ioF, so that a cartridge
---    access never strobes the expansion port in a 1 MHz cycle in which the
---    CPU already ran in a turbo slot.
+-- 1. New output cs_turbo_eligible_o: the accesses that may run in a
+--    turbo slot. Only fast internal memory qualifies.
+-- 2. In hardware-cartridge mode, cs_romL and cs_romH of CPU accesses are
+--    gated with io_enable, like cs_ioE and cs_ioF.
+-- 3. A CPU write to $FF00 (REU trigger) is never turbo-eligible.
 --
--- 2. A CPU write to $FF00 is never turbo-eligible, so that a hardware REU
---    sees this trigger at the falling edge of PHI2 at every turbo speed.
---
--- See the comments at cs_turbo_eligible_o and cs_romL below for details
+-- Details: C64MEGA65 repo, doc/developers/turbo.md
 -- -----------------------------------------------------------------------
 
 library IEEE;
@@ -466,36 +453,15 @@ begin
    -- and inside fpga64_sid_iec.vhd: Search for: 4/7/23 by sy2002: added "and (romL = '0' and romH = '0' and UMAXromH = '0')"
 	cs_ram <= cs_ramLoc or cs_romLLoc or cs_romHLoc or cs_UMAXromHLoc or cs_UMAXnomapLoc or cs_CharLoc or cs_romLoc;
 
-   -- 6/7/26 by sy2002: C64MEGA65 turbo-mode protection for hardware cartridges
-   --
-	-- 11/5/26 by sy2002: clean-cycle rule for hardware cartridges
-	--
-	-- Narrower companion of cs_ram for cpu_cyc in fpga64_sid_iec.vhd. It selects the accesses
-	-- that may run in the turbo slots CPU0/4/8 and at CYCLE_CPUC after a turbo access in the
-	-- same 1 MHz cycle. Every other access (I/O, IO1/IO2, everything on the physical expansion
-	-- port and the CPU write to $FF00) runs only at CYCLE_CPUC of a clean 1 MHz cycle, i.e. one
-	-- in which the CPU has not run before (io_enable = '1'). There, a cartridge gets the same
-	-- window as with turbo off: the CPU address reaches the port only while PHI2 is high (while
-	-- PHI2 is low, aec = '1' and the port shows the VIC-II address), and the data must be valid
-	-- about 410 ns later (CPU1 to CPUD).
-	-- Includes only chip-selects that target fast internal memory:
-	--   cs_ramLoc            — main DRAM (BRAM here), fast.
-	--   cs_CharLoc           — character ROM, internal BRAM, fast.
-	--   cs_romLoc            — BASIC / KERNAL ROM, internal BRAM, fast.
-	--   cs_romLLoc/HLoc/UMAXromHLoc — cartridge ROM, fast ONLY in SIMCRT mode (BRAM cache).
-	--                          In hardware-cart mode they would force a 1 MHz expansion-port
-	--                          access, so they are masked out by sim_crt_i.
-	-- Deliberately excluded:
-	--   cs_UMAXnomapLoc      — Ultimax unmapped (IDE64 path); always served by the physical
-	--                          cart, never turbo-eligible.
-	--   cs_ioE / cs_ioF      — cart bank-switch registers; must run at 1 MHz on real carts
-	--                          AND are already gated with io_enable (cs_ioE / cs_ioF below).
-	--   cpu_ff00_wr          — 11/5/26 by sy2002: a CPU write to $FF00 (RAM below the KERNAL)
-	--                          starts a REU command that waits for it (command bit 4 = 0). A
-	--                          hardware REU snoops the bus for this write at the falling edge
-	--                          of PHI2, where a write from a turbo slot never is. So the write
-	--                          waits for a clean 1 MHz cycle, in all modes. With turbo off,
-	--                          every write runs at CYCLE_CPUC of a clean cycle anyway.
+	-- 6/7/26 and 11/5/26 by sy2002: Narrower companion of cs_ram for cpu_cyc in fpga64_sid_iec.vhd:
+	-- the accesses that may run in a turbo slot. Only fast internal memory qualifies: RAM, character ROM,
+	-- BASIC and Kernal, and in "Simulate cartridge" mode (sim_crt_i = '1') the cartridge ROM, which then
+	-- comes from the BRAM bank cache. Everything else (I/O, IO1/IO2, the hardware cartridge, the Ultimax
+	-- unmapped area) waits for CYCLE_CPUC of a clean 1 MHz cycle (io_enable = '1'), where a cartridge gets
+	-- the same window as with turbo off.
+	-- A CPU write to $FF00 (RAM under the Kernal) can trigger an REU command. A hardware REU looks for it
+	-- when PHI2 falls, and a write from a turbo slot is gone by then. So this write waits, too.
+	-- Details: C64MEGA65 repo, doc/developers/turbo.md, section "What always runs at 1 MHz"
 	cpu_ff00_wr <= '1' when cpuHasBus = '1' and cpuWe = '1' and cpuAddr = x"FF00" else '0';
 
 	cs_turbo_eligible_o <= (cs_ramLoc or cs_CharLoc or cs_romLoc
@@ -510,21 +476,12 @@ begin
 	cs_ioE <= cs_ioELoc and io_enable;
 	cs_ioF <= cs_ioFLoc and io_enable;
 
-	-- 11/5/26 by sy2002: clean-cycle rule for hardware cartridges
-	--
-	-- In hardware-cartridge mode (sim_crt_i = '0'), cs_romL and cs_romH are gated with io_enable
-	-- like cs_ioE and cs_ioF: a ROML or ROMH access that waits for the next clean 1 MHz cycle (see
-	-- cs_turbo_eligible_o) must not strobe the cartridge in the cycle in which it waits. Otherwise
-	-- a write, e.g. to the Ultimax ROMH area $E000-$FFFF, reaches the cartridge twice: at the
-	-- falling edge of PHI2 of the waiting cycle and again in the clean cycle.
-	-- Only CPU accesses are affected: their chip selects are set only while cpuHasBus = '1', i.e.
-	-- from CYCLE_CPU0 to CYCLE_CPUF, and there io_enable is always '1' while turbo is off (after the
-	-- first cycle that follows the configuration of the FPGA, in which the CPU is in reset). In SIMCRT
-	-- mode, the BRAM cache serves ROML and ROMH in the turbo slots, too, so both stay ungated there.
-	-- cs_UMAXromH (VIC-II fetches) stays as it is. cs_UMAXnomap stays ungated, too: this area has
-	-- no strobe on the port, and main.vhd needs the signal to keep its data bus driver off while a
-	-- cartridge may answer. For a waiting access, main.vhd keeps R/W high instead (cpu_deferred in
-	-- fpga64_sid_iec.vhd).
+	-- 11/5/26 by sy2002: In hardware-cartridge mode (sim_crt_i = '0'), a ROML or ROMH access that waits
+	-- for its clean 1 MHz cycle must not select the cartridge while it waits. Otherwise a write, e.g. to
+	-- $E000-$FFFF in Ultimax mode, reaches the cartridge twice. With turbo off, io_enable is always '1'
+	-- while the CPU has the bus. cs_UMAXnomap stays ungated: this area has no select on the port, and
+	-- main.vhd needs the signal to keep its data bus driver off. For a waiting access main.vhd keeps R/W
+	-- high instead (cpu_deferred in fpga64_sid_iec.vhd).
 	cs_romL <= cs_romLLoc and not aec and (io_enable or sim_crt_i); -- 4/7/23 added and not aec by sy2002
 	cs_romH <= cs_romHLoc and not aec and (io_enable or sim_crt_i); -- 4/7/23 added and not aec by sy2002
 	cs_UMAXromH   <= cs_UMAXromHLoc and aec;    -- 4/7/23 added and aec by sy2002
